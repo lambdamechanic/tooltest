@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.4.3](https://github.com/lambdamechanic/tooltest/compare/tooltest-v0.4.2...tooltest-v0.4.3) - 2026-12-04
+
+### Other
+
+- Merge pull request #131 from lambdamechanic/hegel-port
+
 ## [0.4.2](https://github.com/lambdamechanic/tooltest/compare/tooltest-v0.4.1...tooltest-v0.4.2) - 2026-02-16
 
 ### Other

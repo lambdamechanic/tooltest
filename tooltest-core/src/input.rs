@@ -32,7 +32,7 @@ fn default_uncallable_limit() -> usize {
 pub struct TooltestInput {
     /// Target MCP transport configuration.
     pub target: TooltestTarget,
-    /// Number of proptest cases to execute.
+    /// Number of property-based test cases to execute.
     #[serde(default = "default_cases")]
     pub cases: u32,
     /// Minimum sequence length per generated run.

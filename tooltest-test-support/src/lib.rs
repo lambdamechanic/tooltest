@@ -156,7 +156,9 @@ impl Transport<RoleClient> for ListToolsTransport {
                 }
                 _ => None,
             };
-            let _ = response.map(|response| response_tx.send(response));
+            if let Some(response) = response {
+                let _ = response_tx.send(response);
+            }
         }
         std::future::ready(Ok(()))
     }

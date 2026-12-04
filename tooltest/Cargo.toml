@@ -21,7 +21,6 @@ test = false
 [[bin]]
 name = "tooltest_test_server"
 path = "src/bin/tooltest_test_server.rs"
-test = false
 
 [[bin]]
 name = "tooltest_flaky_stdio_server"

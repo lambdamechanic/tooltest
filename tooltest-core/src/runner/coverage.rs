@@ -133,6 +133,10 @@ impl<'a> CoverageTracker<'a> {
         *self.failures.entry(tool.to_string()).or_insert(0) += 1;
     }
 
+    pub(super) fn distinct_called_tools(&self) -> usize {
+        self.counts.values().filter(|count| **count > 0).count()
+    }
+
     pub(super) fn record_call(&mut self, invocation: &ToolInvocation, response: &CallToolResult) {
         let (output, error) = if response.is_error.unwrap_or(false) {
             (None, Some(response.clone()))

@@ -3,9 +3,10 @@ use std::sync::Mutex;
 use tooltest_test_support as _;
 use tooltest_test_support::EnvVarGuard;
 
-#[path = "../src/test_server.rs"]
-mod test_server;
-
+use super::test_server::{
+    current_dir, handle_message, invalid_tool_stub, list_tools_response, run, run_main, run_server,
+    tool_stub, validate_expectations, write_response,
+};
 use rmcp::model::{
     CallToolRequest, CallToolRequestParam, ClientJsonRpcMessage, ClientNotification, ClientRequest,
     Extensions, InitializeRequest, InitializeRequestParam, InitializedNotification, JsonRpcRequest,
@@ -13,10 +14,6 @@ use rmcp::model::{
     ServerResult,
 };
 use serde_json::json;
-use test_server::{
-    current_dir, handle_message, invalid_tool_stub, list_tools_response, run, run_main, run_server,
-    tool_stub, validate_expectations, write_response,
-};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 const EXPECTATION_ENV_KEYS: &[&str] = &[

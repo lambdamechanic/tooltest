@@ -1,39 +1,58 @@
 use std::collections::BTreeMap;
-use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::generator::{
-    decode_pointer_segment, invocation_sequence_strategy, invocation_strategy,
-    invocation_strategy_from_corpus, path_from_pointer, schema_violations, Constraint,
-    ConstraintKind, InvocationError, PathSegment, PreparedTool, SchemaRegexIndex, ValueCorpus,
+    decode_pointer_segment, draw_invocation, draw_invocation_from_corpus, draw_invocation_sequence,
+    path_from_pointer, schema_violations, Constraint, ConstraintKind, InvocationError, PathSegment,
+    PreparedTool, SchemaRegexIndex, ValueCorpus,
 };
 use crate::{JsonObject, StateMachineConfig, ToolPredicate};
+use hegel::generators as gs;
+use hegel::{Database, HealthCheck, Hegel, Phase, Settings, TestCase, Verbosity};
 use jsonschema::draft202012;
 use nonempty::nonempty;
-use proptest::prelude::*;
 use rmcp::model::Tool;
 use serde_json::json;
 use serde_json::Value as JsonValue;
 
-fn sample<T: fmt::Debug>(strategy: BoxedStrategy<T>) -> T {
-    let mut runner = proptest::test_runner::TestRunner::default();
-    strategy
-        .new_tree(&mut runner)
-        .expect("value tree")
-        .current()
+fn hegel_settings(cases: u64) -> Settings {
+    Settings::new()
+        .test_cases(cases)
+        .seed(Some(0))
+        .database(Database::Disabled)
+        .print_blob(false)
+        .verbosity(Verbosity::Quiet)
+        .suppress_health_check(HealthCheck::all())
+        .phases([Phase::Generate])
 }
 
-fn sample_many<T: fmt::Debug>(strategy: BoxedStrategy<T>, count: usize) -> Vec<T> {
-    let mut runner = proptest::test_runner::TestRunner::deterministic();
-    let mut values = Vec::with_capacity(count);
-    for _ in 0..count {
-        let value = strategy
-            .new_tree(&mut runner)
-            .expect("value tree")
-            .current();
-        values.push(value);
-    }
-    values
+fn draw_once<T: Send + 'static>(mut f: impl FnMut(&TestCase) -> T) -> T {
+    let result = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&result);
+    Hegel::new(move |tc: TestCase| {
+        *slot.lock().expect("result lock") = Some(f(&tc));
+    })
+    .settings(hegel_settings(1))
+    .run();
+    let drawn = result
+        .lock()
+        .expect("result lock")
+        .take()
+        .expect("drawn value");
+    drawn
+}
+
+fn draw_many<T: Send + 'static>(count: usize, mut f: impl FnMut(&TestCase) -> T) -> Vec<T> {
+    let values = Arc::new(Mutex::new(Vec::with_capacity(count)));
+    let slot = Arc::clone(&values);
+    Hegel::new(move |tc: TestCase| {
+        let value = f(&tc);
+        slot.lock().expect("values lock").push(value);
+    })
+    .settings(hegel_settings(count as u64))
+    .run();
+    let drawn = std::mem::take(&mut *values.lock().expect("values lock"));
+    drawn
 }
 
 fn tool_with_schema(name: &str, schema: JsonObject) -> PreparedTool {
@@ -58,100 +77,110 @@ fn schema_violations_for(schema: &JsonObject, value: &JsonValue) -> Vec<Constrai
     schema_violations(schema, value, &patterns)
 }
 
-fn schema_key() -> impl Strategy<Value = String> {
-    proptest::collection::vec(proptest::char::range('a', 'z'), 1..=8)
-        .prop_map(|chars| chars.into_iter().collect())
+fn draw_schema_key(tc: &TestCase) -> String {
+    tc.draw_silent(
+        gs::text()
+            .min_size(1)
+            .max_size(8)
+            .alphabet("abcdefghijklmnopqrstuvwxyz"),
+    )
 }
 
-fn scalar_json_value() -> impl Strategy<Value = JsonValue> {
-    prop_oneof![
-        any::<bool>().prop_map(JsonValue::Bool),
-        any::<i64>().prop_map(JsonValue::from),
-        proptest::collection::vec(proptest::char::range('a', 'z'), 1..=8)
-            .prop_map(|chars| JsonValue::String(chars.into_iter().collect())),
-    ]
+fn draw_scalar_json_value(tc: &TestCase) -> JsonValue {
+    match tc.draw_silent(gs::integers::<u8>().min_value(0).max_value(2)) {
+        0 => JsonValue::Bool(tc.draw_silent(gs::booleans())),
+        1 => JsonValue::from(tc.draw_silent(gs::integers::<i64>())),
+        _ => JsonValue::String(draw_schema_key(tc)),
+    }
 }
 
-fn schema_leaf() -> impl Strategy<Value = JsonValue> {
-    prop_oneof![
-        Just(json!({ "type": "string" })),
-        Just(json!({ "type": "string", "minLength": 1, "maxLength": 4 })),
-        Just(json!({ "type": "string", "minLength": 1, "maxLength": 4, "pattern": "a+" })),
-        Just(json!({ "type": "number" })),
-        Just(json!({ "type": "number", "minimum": 0.0, "maximum": 10.0 })),
-        Just(json!({ "type": "integer" })),
-        Just(json!({ "type": "integer", "minimum": -3.0, "maximum": 3.0 })),
-        Just(json!({ "type": "boolean" })),
-        scalar_json_value().prop_map(|value| json!({ "const": value })),
-        proptest::collection::vec(scalar_json_value(), 1..=4)
-            .prop_map(|values| json!({ "enum": values })),
-    ]
+fn draw_schema_leaf(tc: &TestCase) -> JsonValue {
+    match tc.draw_silent(gs::integers::<u8>().min_value(0).max_value(9)) {
+        0 => json!({ "type": "string" }),
+        1 => json!({ "type": "string", "minLength": 1, "maxLength": 4 }),
+        2 => json!({ "type": "string", "minLength": 1, "maxLength": 4, "pattern": "a+" }),
+        3 => json!({ "type": "number" }),
+        4 => json!({ "type": "number", "minimum": 0.0, "maximum": 10.0 }),
+        5 => json!({ "type": "integer" }),
+        6 => json!({ "type": "integer", "minimum": -3.0, "maximum": 3.0 }),
+        7 => json!({ "type": "boolean" }),
+        8 => json!({ "const": draw_scalar_json_value(tc) }),
+        _ => {
+            let count = tc.draw_silent(gs::integers::<usize>().min_value(1).max_value(4));
+            let values: Vec<JsonValue> = (0..count).map(|_| draw_scalar_json_value(tc)).collect();
+            json!({ "enum": values })
+        }
+    }
 }
 
-fn schema_object_with_required(
+fn draw_schema_object_with_required(
+    tc: &TestCase,
     properties: BTreeMap<String, JsonValue>,
-) -> BoxedStrategy<JsonValue> {
+) -> JsonValue {
     let keys: Vec<String> = properties.keys().cloned().collect();
-    let required_strategy: BoxedStrategy<Vec<String>> = if keys.is_empty() {
-        Just(Vec::new()).boxed()
+    let mut required = Vec::new();
+    for key in &keys {
+        if tc.draw_silent(gs::booleans()) {
+            required.push(key.clone());
+        }
+    }
+    let mut schema = json!({ "type": "object", "properties": properties });
+    if !required.is_empty() {
+        schema
+            .as_object_mut()
+            .expect("schema object")
+            .insert("required".to_string(), json!(required));
+    }
+    schema
+}
+
+fn draw_schema_value(tc: &TestCase, depth: usize) -> JsonValue {
+    if depth == 0 || tc.draw_silent(gs::booleans()) {
+        return draw_schema_leaf(tc);
+    }
+    if tc.draw_silent(gs::booleans()) {
+        let count = tc.draw_silent(gs::integers::<usize>().min_value(0).max_value(4));
+        let mut properties = BTreeMap::new();
+        for _ in 0..count {
+            let key = draw_schema_key(tc);
+            let value = draw_schema_value(tc, depth - 1);
+            properties.insert(key, value);
+        }
+        draw_schema_object_with_required(tc, properties)
     } else {
-        proptest::collection::vec(proptest::sample::select(keys.clone()), 0..=keys.len())
-            .prop_map(|mut required| {
-                required.sort();
-                required.dedup();
-                required
-            })
-            .boxed()
-    };
-
-    required_strategy
-        .prop_map(move |required| {
-            let mut schema = json!({ "type": "object", "properties": properties.clone() });
-            if !required.is_empty() {
-                schema
-                    .as_object_mut()
-                    .expect("schema object")
-                    .insert("required".to_string(), json!(required));
-            }
-            schema
-        })
-        .boxed()
-}
-
-fn schema_value_strategy() -> impl Strategy<Value = JsonValue> {
-    schema_leaf().prop_recursive(3, 16, 4, |inner| {
-        prop_oneof![
-            proptest::collection::btree_map(schema_key(), inner.clone(), 0..=4)
-                .prop_flat_map(schema_object_with_required),
-            inner.prop_flat_map(|items| {
-                prop_oneof![
-                    Just(json!({ "type": "array", "items": items.clone() })),
-                    Just(json!({
-                        "type": "array",
-                        "items": items.clone(),
-                        "minItems": 1,
-                        "maxItems": 3
-                    })),
-                    Just(json!({
-                        "type": "array",
-                        "items": items,
-                        "minItems": 0,
-                        "maxItems": 0
-                    })),
-                ]
+        let items = draw_schema_value(tc, depth - 1);
+        match tc.draw_silent(gs::integers::<u8>().min_value(0).max_value(2)) {
+            0 => json!({ "type": "array", "items": items }),
+            1 => json!({
+                "type": "array",
+                "items": items,
+                "minItems": 1,
+                "maxItems": 3
             }),
-        ]
-    })
+            _ => json!({
+                "type": "array",
+                "items": items,
+                "minItems": 0,
+                "maxItems": 0
+            }),
+        }
+    }
 }
 
-fn schema_strategy() -> impl Strategy<Value = JsonValue> {
-    proptest::collection::btree_map(schema_key(), schema_value_strategy(), 0..=4)
-        .prop_flat_map(schema_object_with_required)
+fn draw_schema(tc: &TestCase) -> JsonValue {
+    let count = tc.draw_silent(gs::integers::<usize>().min_value(0).max_value(4));
+    let mut properties = BTreeMap::new();
+    for _ in 0..count {
+        let key = draw_schema_key(tc);
+        let value = draw_schema_value(tc, 2);
+        properties.insert(key, value);
+    }
+    draw_schema_object_with_required(tc, properties)
 }
 
 #[test]
 fn invocation_strategy_errors_on_empty_tools() {
-    let error = invocation_strategy(&[], None).expect_err("no tools");
+    let error = draw_once(|tc| draw_invocation(tc, &[], None).expect_err("no tools"));
     assert!(matches!(error, InvocationError::NoEligibleTools));
 }
 
@@ -173,8 +202,8 @@ fn invocation_strategy_builds_arguments_from_schema() {
         schema
     };
     let tool = tool_with_schema("search", schema);
-    let strategy = invocation_strategy(&[tool], None).expect("strategy");
-    let invocation = sample(strategy);
+    let invocation =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect("invocation"));
     assert_eq!(invocation.name.as_ref(), "search");
     let args = invocation.arguments.expect("arguments");
     assert_eq!(args.get("query"), Some(&json!("hello")));
@@ -197,8 +226,9 @@ fn invocation_strategy_respects_oneof_required_properties() {
             ]
         }),
     );
-    let strategy = invocation_strategy(&[tool], None).expect("strategy");
-    let samples = sample_many(strategy, 32);
+    let samples = draw_many(32, move |tc| {
+        draw_invocation(tc, std::slice::from_ref(&tool), None).expect("invocation")
+    });
     for invocation in samples {
         let args = invocation.arguments.expect("arguments");
         assert!(
@@ -231,10 +261,11 @@ fn state_machine_invocation_strategy_respects_oneof_required_properties() {
     };
     let mut corpus = ValueCorpus::default();
     corpus.seed_strings(config.seed_strings.clone());
-    let strategy = invocation_strategy_from_corpus(&[tool], None, &corpus, false)
-        .expect("strategy")
-        .expect("callable");
-    let invocation = sample(strategy);
+    let invocation = draw_once(|tc| {
+        draw_invocation_from_corpus(tc, std::slice::from_ref(&tool), None, &corpus, false)
+            .expect("draw")
+            .expect("callable")
+    });
     let args = invocation.arguments.expect("arguments");
     assert!(
         args.contains_key("vendor") || args.contains_key("product"),
@@ -265,8 +296,8 @@ fn invocation_strategy_resolves_ref_in_items_schema() {
             "required": ["fields"]
         }),
     );
-    let strategy = invocation_strategy(&[tool], None).expect("strategy");
-    let invocation = sample(strategy);
+    let invocation =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect("invocation"));
     let args = invocation.arguments.expect("arguments");
     let fields = args
         .get("fields")
@@ -286,13 +317,10 @@ fn invocation_strategy_generates_for_kev_related_cves_schema() {
     ))
     .expect("schema json");
     let tool = tool_with_schema_value("get_related_cves", schema);
-    let strategy = invocation_strategy(&[tool], None).expect("strategy");
-    let mut runner = proptest::test_runner::TestRunner::default();
-    for _ in 0..32 {
-        let invocation = strategy
-            .new_tree(&mut runner)
-            .expect("value tree")
-            .current();
+    let samples = draw_many(32, move |tc| {
+        draw_invocation(tc, std::slice::from_ref(&tool), None).expect("invocation")
+    });
+    for invocation in samples {
         let args = invocation.arguments.expect("arguments");
         assert!(args.contains_key("vendor") || args.contains_key("product"));
     }
@@ -317,8 +345,9 @@ fn invocation_strategy_applies_predicate() {
     let tool = tool_with_schema("toggle", schema);
     let predicate: ToolPredicate =
         Arc::new(|name, input| name == "toggle" && input.get("flag") == Some(&json!(true)));
-    let strategy = invocation_strategy(&[tool], Some(&predicate)).expect("strategy");
-    let invocation = sample(strategy);
+    let invocation = draw_once(|tc| {
+        draw_invocation(tc, std::slice::from_ref(&tool), Some(&predicate)).expect("invocation")
+    });
     assert_eq!(invocation.name.as_ref(), "toggle");
     let args = invocation.arguments.expect("arguments");
     assert_eq!(args.get("flag"), Some(&json!(true)));
@@ -335,8 +364,9 @@ fn invocation_strategy_respects_min_length() {
             }
         }),
     );
-    let strategy = invocation_strategy(&[tool], None).expect("strategy");
-    let samples = sample_many(strategy, 64);
+    let samples = draw_many(64, move |tc| {
+        draw_invocation(tc, std::slice::from_ref(&tool), None).expect("invocation")
+    });
     let all_long_enough = samples.iter().all(|invocation| {
         invocation
             .arguments
@@ -359,8 +389,9 @@ fn invocation_strategy_respects_max_length() {
             }
         }),
     );
-    let strategy = invocation_strategy(&[tool], None).expect("strategy");
-    let samples = sample_many(strategy, 64);
+    let samples = draw_many(64, move |tc| {
+        draw_invocation(tc, std::slice::from_ref(&tool), None).expect("invocation")
+    });
     let all_short_enough = samples.iter().all(|invocation| {
         invocation
             .arguments
@@ -383,9 +414,10 @@ fn invocation_strategy_respects_pattern() {
             }
         }),
     );
-    let strategy = invocation_strategy(&[tool], None).expect("strategy");
     let regex = regex::Regex::new("a+").expect("regex");
-    let samples = sample_many(strategy, 64);
+    let samples = draw_many(64, move |tc| {
+        draw_invocation(tc, std::slice::from_ref(&tool), None).expect("invocation")
+    });
     let all_match = samples.iter().all(|invocation| {
         invocation
             .arguments
@@ -408,7 +440,8 @@ fn invocation_strategy_errors_on_invalid_string_length_bounds() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "invalid");
@@ -429,9 +462,10 @@ fn invocation_strategy_allows_anchored_pattern() {
             }
         }),
     );
-    let strategy = invocation_strategy(&[tool], None).expect("strategy");
     let regex = regex::Regex::new("^a+$").expect("regex");
-    let samples = sample_many(strategy, 32);
+    let samples = draw_many(32, move |tc| {
+        draw_invocation(tc, std::slice::from_ref(&tool), None).expect("invocation")
+    });
     let all_match = samples.iter().all(|invocation| {
         invocation
             .arguments
@@ -454,7 +488,8 @@ fn invocation_strategy_errors_on_boundary_pattern() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "invalid");
@@ -475,8 +510,9 @@ fn invocation_strategy_respects_number_bounds() {
             }
         }),
     );
-    let strategy = invocation_strategy(&[tool], None).expect("strategy");
-    let samples = sample_many(strategy, 64);
+    let samples = draw_many(64, move |tc| {
+        draw_invocation(tc, std::slice::from_ref(&tool), None).expect("invocation")
+    });
     let all_in_range = samples.iter().all(|invocation| {
         invocation
             .arguments
@@ -499,7 +535,8 @@ fn invocation_strategy_errors_on_invalid_number_bounds() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "invalid");
@@ -520,7 +557,8 @@ fn invocation_strategy_errors_on_invalid_integer_bounds() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "invalid");
@@ -546,8 +584,9 @@ fn invocation_strategy_respects_array_bounds() {
             }
         }),
     );
-    let strategy = invocation_strategy(&[tool], None).expect("strategy");
-    let samples = sample_many(strategy, 64);
+    let samples = draw_many(64, move |tc| {
+        draw_invocation(tc, std::slice::from_ref(&tool), None).expect("invocation")
+    });
     let all_in_range = samples.iter().all(|invocation| {
         invocation
             .arguments
@@ -575,7 +614,8 @@ fn invocation_strategy_errors_on_invalid_array_bounds() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "invalid");
@@ -597,7 +637,8 @@ fn invocation_strategy_errors_on_required_unknown_property() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "invalid");
@@ -619,7 +660,8 @@ fn invocation_strategy_errors_on_required_without_properties() {
             "required": ["missing"]
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "invalid");
@@ -647,7 +689,8 @@ fn invocation_strategy_errors_on_nested_required_unknown_property() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "invalid");
@@ -671,7 +714,8 @@ fn invocation_strategy_errors_on_nested_required_without_properties() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "invalid");
@@ -695,8 +739,8 @@ fn invocation_strategy_allows_nested_empty_required_without_properties() {
             }
         }),
     );
-    let strategy = invocation_strategy(&[tool], None).expect("strategy");
-    let invocation = sample(strategy);
+    let invocation =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect("invocation"));
     let args = invocation.arguments.expect("arguments");
     assert!(matches!(args.get("nested"), Some(JsonValue::Object(_))));
 }
@@ -704,7 +748,8 @@ fn invocation_strategy_allows_nested_empty_required_without_properties() {
 #[test]
 fn invocation_strategy_rejects_non_object_schema() {
     let tool = tool_with_schema_value("bad", json!({ "type": "string" }));
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "bad");
@@ -714,12 +759,12 @@ fn invocation_strategy_rejects_non_object_schema() {
     }
 }
 
-proptest_async::proptest! {
-    #[test]
-    fn invocation_strategy_generates_values_matching_schema(schema in schema_strategy()) {
+#[test]
+fn invocation_strategy_generates_values_matching_schema() {
+    Hegel::new(|tc: TestCase| {
+        let schema = draw_schema(&tc);
         let schema_object = schema.as_object().cloned().expect("schema object");
         let tool = tool_with_schema("generated", schema_object);
-        let strategy = invocation_strategy(&[tool], None).expect("strategy");
         let validator = draft202012::new(&schema).expect("schema compile");
 
         let properties = schema
@@ -728,23 +773,26 @@ proptest_async::proptest! {
             .cloned()
             .unwrap_or_default();
 
-        let mut runner = proptest::test_runner::TestRunner::default();
         for _ in 0..8 {
-            let invocation = strategy.new_tree(&mut runner).expect("value tree").current();
+            let invocation =
+                draw_invocation(&tc, std::slice::from_ref(&tool), None).expect("invocation");
             let args = invocation.arguments.expect("arguments");
             for key in properties.keys() {
-                prop_assert!(args.contains_key(key));
+                assert!(args.contains_key(key));
             }
             let instance = JsonValue::Object(args);
-            prop_assert!(validator.validate(&instance).is_ok());
+            assert!(validator.validate(&instance).is_ok());
         }
-    }
+    })
+    .settings(hegel_settings(32))
+    .run();
 }
 
 #[test]
 fn invocation_strategy_errors_on_missing_type() {
     let tool = tool_with_schema_value("missing", json!({ "properties": {} }));
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "missing");
@@ -757,7 +805,8 @@ fn invocation_strategy_errors_on_missing_type() {
 #[test]
 fn invocation_strategy_errors_on_non_string_type() {
     let tool = tool_with_schema_value("bad", json!({ "type": 5 }));
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "bad");
@@ -770,7 +819,8 @@ fn invocation_strategy_errors_on_non_string_type() {
 #[test]
 fn invocation_strategy_errors_on_properties_not_object() {
     let tool = tool_with_schema_value("bad", json!({ "type": "object", "properties": [] }));
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "bad");
@@ -791,7 +841,8 @@ fn invocation_strategy_errors_on_property_schema_not_object() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "bad");
@@ -812,7 +863,8 @@ fn invocation_strategy_errors_on_enum_empty() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "bad");
@@ -852,7 +904,8 @@ fn invocation_strategy_errors_on_property_missing_type() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "bad");
@@ -873,7 +926,8 @@ fn invocation_strategy_errors_on_array_missing_items() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "bad");
@@ -894,7 +948,8 @@ fn invocation_strategy_errors_on_array_items_not_object() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "bad");
@@ -924,8 +979,8 @@ fn invocation_strategy_supports_scalar_types_and_structures() {
             }
         }),
     );
-    let strategy = invocation_strategy(&[tool], None).expect("strategy");
-    let invocation = sample(strategy);
+    let invocation =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect("invocation"));
     let args = invocation.arguments.expect("arguments");
     assert_eq!(args.get("fixed"), Some(&json!("value")));
     assert!(matches!(args.get("choice"), Some(JsonValue::String(_))));
@@ -955,8 +1010,8 @@ fn invocation_strategy_supports_anyof_union() {
             }
         }),
     );
-    let strategy = invocation_strategy(&[tool], None).expect("strategy");
-    let invocation = sample(strategy);
+    let invocation =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect("invocation"));
     let args = invocation.arguments.expect("arguments");
     let value = args.get("value").expect("value");
     let schema = json!({
@@ -985,8 +1040,8 @@ fn invocation_strategy_supports_oneof_union() {
             }
         }),
     );
-    let strategy = invocation_strategy(&[tool], None).expect("strategy");
-    let invocation = sample(strategy);
+    let invocation =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect("invocation"));
     let args = invocation.arguments.expect("arguments");
     let value = args.get("value").expect("value");
     let schema = json!({
@@ -1010,8 +1065,8 @@ fn invocation_strategy_supports_nullable_type_union() {
             }
         }),
     );
-    let strategy = invocation_strategy(&[tool], None).expect("strategy");
-    let invocation = sample(strategy);
+    let invocation =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect("invocation"));
     let args = invocation.arguments.expect("arguments");
     let value = args.get("value").expect("value");
     let schema = json!({ "type": ["string", "null"], "minLength": 1 });
@@ -1022,8 +1077,8 @@ fn invocation_strategy_supports_nullable_type_union() {
 #[test]
 fn invocation_strategy_defaults_to_empty_object_when_no_properties() {
     let tool = tool_with_schema_value("empty", json!({ "type": "object" }));
-    let strategy = invocation_strategy(&[tool], None).expect("strategy");
-    let invocation = sample(strategy);
+    let invocation =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect("invocation"));
     let args = invocation.arguments.expect("arguments");
     assert!(args.is_empty());
 }
@@ -1031,8 +1086,8 @@ fn invocation_strategy_defaults_to_empty_object_when_no_properties() {
 #[test]
 fn invocation_strategy_allows_empty_required_without_properties() {
     let tool = tool_with_schema_value("empty", json!({ "type": "object", "required": [] }));
-    let strategy = invocation_strategy(&[tool], None).expect("strategy");
-    let invocation = sample(strategy);
+    let invocation =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect("invocation"));
     let args = invocation.arguments.expect("arguments");
     assert!(args.is_empty());
 }
@@ -1046,14 +1101,15 @@ fn invocation_sequence_strategy_generates_in_range() {
             "properties": { "value": { "const": "ok" } }
         }),
     );
-    let strategy = invocation_sequence_strategy(&[tool], None, 1..=3).expect("strategy");
-    let sequence = sample(strategy);
+    let sequence = draw_once(|tc| {
+        draw_invocation_sequence(tc, std::slice::from_ref(&tool), None, 1..=3).expect("sequence")
+    });
     assert!((1..=3).contains(&sequence.len()));
 }
 
 #[test]
 fn invocation_sequence_strategy_errors_on_empty_tools() {
-    let error = invocation_sequence_strategy(&[], None, 1..=1).expect_err("error");
+    let error = draw_once(|tc| draw_invocation_sequence(tc, &[], None, 1..=1).expect_err("error"));
     assert!(matches!(error, InvocationError::NoEligibleTools));
 }
 
@@ -1073,7 +1129,8 @@ fn invocation_strategy_errors_on_nested_property_schema_not_object() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "bad");
@@ -1099,7 +1156,8 @@ fn invocation_strategy_errors_on_nested_property_missing_type() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "bad");
@@ -1120,7 +1178,8 @@ fn invocation_strategy_errors_on_unsupported_schema_type() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "bad");
@@ -1141,7 +1200,8 @@ fn invocation_strategy_errors_on_anyof_empty() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "bad");
@@ -1162,7 +1222,8 @@ fn invocation_strategy_errors_on_oneof_empty() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "bad");
@@ -1183,7 +1244,8 @@ fn invocation_strategy_errors_on_anyof_non_object_branch() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "bad");
@@ -1204,7 +1266,8 @@ fn invocation_strategy_errors_on_oneof_non_object_branch() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "bad");
@@ -1230,7 +1293,8 @@ fn invocation_strategy_errors_on_anyof_branch_invalid_type() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "bad");
@@ -1251,7 +1315,8 @@ fn invocation_strategy_errors_on_empty_type_union() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "bad");
@@ -1272,7 +1337,8 @@ fn invocation_strategy_errors_on_array_items_missing_type() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "bad");
@@ -1293,7 +1359,8 @@ fn invocation_strategy_errors_on_type_union_non_string() {
             }
         }),
     );
-    let error = invocation_strategy(&[tool], None).expect_err("error");
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
     match error {
         InvocationError::UnsupportedSchema { tool, reason } => {
             assert_eq!(tool, "bad");
@@ -1318,8 +1385,58 @@ fn invocation_strategy_rejects_inputs_when_predicate_fails() {
         }),
     );
     let predicate: ToolPredicate = Arc::new(|_, _| false);
-    let error = invocation_strategy(&[tool], Some(&predicate)).expect_err("error");
+    let error = draw_once(|tc| {
+        draw_invocation(tc, std::slice::from_ref(&tool), Some(&predicate)).expect_err("error")
+    });
     assert!(matches!(error, InvocationError::NoEligibleTools));
+}
+
+#[test]
+fn draw_invocation_uses_ascii_regex_semantics_for_digit_and_word() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "cve": { "type": "string", "pattern": "^CVE-\\d{4}-\\d{4,}$", "maxLength": 20 },
+            "word": { "type": "string", "pattern": "^\\w{3,6}$" }
+        },
+        "required": ["cve", "word"]
+    });
+    let validator = draft202012::new(&schema).expect("schema compile");
+    let tool = tool_with_schema_value("cve_tool", schema);
+    let samples = draw_many(32, move |tc| {
+        draw_invocation(tc, std::slice::from_ref(&tool), None).expect("invocation")
+    });
+    for invocation in samples {
+        let args = invocation.arguments.expect("arguments");
+        let cve = args.get("cve").and_then(JsonValue::as_str).expect("cve");
+        let word = args.get("word").and_then(JsonValue::as_str).expect("word");
+        assert!(cve.is_ascii(), "expected ASCII CVE string, got {cve:?}");
+        assert!(word.is_ascii(), "expected ASCII word string, got {word:?}");
+        assert!(validator.validate(&JsonValue::Object(args)).is_ok());
+    }
+}
+
+#[test]
+fn draw_invocation_errors_when_pattern_cannot_satisfy_length_bounds() {
+    let tool = tool_with_schema_value(
+        "impossible",
+        json!({
+            "type": "object",
+            "properties": {
+                "value": { "type": "string", "pattern": "^a$", "minLength": 5, "maxLength": 5 }
+            },
+            "required": ["value"]
+        }),
+    );
+    let error =
+        draw_once(|tc| draw_invocation(tc, std::slice::from_ref(&tool), None).expect_err("error"));
+    match error {
+        InvocationError::UnsupportedSchema { tool, reason } => {
+            assert_eq!(tool, "impossible");
+            assert_eq!(reason, "pattern could not satisfy string length bounds");
+        }
+        _ => panic!("expected UnsupportedSchema"),
+    }
 }
 
 #[test]

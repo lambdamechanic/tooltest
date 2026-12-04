@@ -1,21 +1,21 @@
-//! Proptest-based tool invocation generation driven by MCP schemas.
+//! Hegel-based tool invocation generation driven by MCP schemas.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Deref;
+use std::sync::Arc;
 
+use hegel::generators::{self as gs, Collection, RegexGenerator};
+use hegel::TestCase;
 use nonempty::NonEmpty;
-use proptest::prelude::*;
-use proptest::test_runner::{Config as ProptestConfig, RngAlgorithm, TestRng, TestRunner};
 use regex::Regex;
-use regex_syntax::hir::Hir;
+use regex_syntax::hir::{Hir, HirKind};
 use regex_syntax::ParserBuilder;
 use rmcp::model::{JsonObject, Tool};
 use serde_json::{Number, Value as JsonValue};
 
-use crate::{StateMachineConfig, ToolInvocation, ToolPredicate};
+use crate::{ToolInvocation, ToolPredicate};
 
 mod corpus;
 mod schema;
@@ -34,30 +34,9 @@ mod tests;
 #[cfg(test)]
 use corpus::number_to_i64;
 
-thread_local! {
-    static LAST_REJECT_CONTEXT: RefCell<Option<String>> = const { RefCell::new(None) };
-}
-
-pub(crate) fn clear_reject_context() {
-    LAST_REJECT_CONTEXT.with(|context| {
-        *context.borrow_mut() = None;
-    });
-}
-
-pub(crate) fn take_reject_context() -> Option<String> {
-    LAST_REJECT_CONTEXT.with(|context| context.borrow_mut().take())
-}
-
-pub(crate) fn record_reject_context(context: String) {
-    LAST_REJECT_CONTEXT.with(|stored| {
-        *stored.borrow_mut() = Some(context);
-    });
-}
-
-#[cfg(test)]
-pub(crate) fn set_reject_context_for_test(context: String) {
-    record_reject_context(context);
-}
+const PREDICATE_ATTEMPT_SPAN_LABEL: u64 = 0x7001_0001;
+const PATTERN_ATTEMPT_SPAN_LABEL: u64 = 0x7001_0002;
+const MAX_PATTERN_LENGTH_ATTEMPTS: usize = 64;
 
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedTool {
@@ -135,9 +114,18 @@ impl CompiledPattern {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct CompiledGenerationPattern {
-    hir: Hir,
+    pattern: String,
+    generator: Arc<RegexGenerator>,
+}
+
+impl fmt::Debug for CompiledGenerationPattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompiledGenerationPattern")
+            .field("pattern", &self.pattern)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -179,238 +167,187 @@ impl fmt::Display for InvocationError {
 
 impl std::error::Error for InvocationError {}
 
-#[derive(Clone, Debug)]
-pub(crate) struct StateMachineSequence {
-    pub(crate) seeds: Vec<u64>,
-}
-
-impl StateMachineSequence {
-    fn empty() -> Self {
-        Self { seeds: Vec::new() }
+fn draw_index(tc: &TestCase, len: usize) -> usize {
+    debug_assert!(len > 0);
+    if len <= 1 {
+        0
+    } else {
+        tc.draw_silent(gs::integers::<usize>().min_value(0).max_value(len - 1))
     }
 }
 
-/// Builds a proptest strategy that yields tool invocations from MCP tool schemas.
-pub(crate) fn invocation_strategy(
+/// Draws a tool invocation from MCP tool schemas using Hegel.
+pub(crate) fn draw_invocation(
+    tc: &TestCase,
     tools: &[PreparedTool],
     predicate: Option<&ToolPredicate>,
-) -> Result<BoxedStrategy<ToolInvocation>, InvocationError> {
-    let mut strategies = Vec::new();
+) -> Result<ToolInvocation, InvocationError> {
+    if tools.is_empty() {
+        return Err(InvocationError::NoEligibleTools);
+    }
     for tool in tools {
-        let tool_name = tool.name.clone();
-        let predicate_name = tool.name.to_string();
-        let arguments = input_object_strategy(tool)?;
-        let predicate = predicate.cloned();
-
-        let strategy = arguments
-            .prop_filter_map("predicate rejected tool input", move |args| {
-                if let Some(predicate) = &predicate {
-                    let input = JsonValue::Object(args.clone());
-                    if !predicate(&predicate_name, &input) {
-                        return None;
-                    }
-                }
-                Some(ToolInvocation {
-                    name: tool_name.clone(),
-                    arguments: Some(args),
-                })
-            })
-            .boxed();
-
-        strategies.push(strategy);
+        validate_input_object_schema(tool.input_schema.as_ref(), tool)?;
     }
 
-    if strategies.is_empty() {
-        return Err(InvocationError::NoEligibleTools);
-    }
+    let Some(predicate) = predicate else {
+        let idx = draw_index(tc, tools.len());
+        let tool = &tools[idx];
+        let arguments = draw_input_object(tc, tool)?;
+        return Ok(ToolInvocation {
+            name: tool.name.clone(),
+            arguments: Some(arguments),
+        });
+    };
 
-    let union = proptest::strategy::Union::new(strategies).boxed();
-    let mut runner = proptest::test_runner::TestRunner::deterministic();
-    if union.new_tree(&mut runner).is_err() {
-        return Err(InvocationError::NoEligibleTools);
+    let max_attempts = 64.max(tools.len() * 4);
+    for _ in 0..max_attempts {
+        tc.start_span(PREDICATE_ATTEMPT_SPAN_LABEL);
+        let idx = draw_index(tc, tools.len());
+        let tool = &tools[idx];
+        let arguments = match draw_input_object(tc, tool) {
+            Ok(args) => args,
+            Err(error) => {
+                tc.stop_span(true);
+                return Err(error);
+            }
+        };
+        let input = JsonValue::Object(arguments.clone());
+        if predicate(tool.name.as_ref(), &input) {
+            tc.stop_span(false);
+            return Ok(ToolInvocation {
+                name: tool.name.clone(),
+                arguments: Some(arguments),
+            });
+        }
+        tc.stop_span(true);
     }
-    Ok(union)
+    Err(InvocationError::NoEligibleTools)
 }
 
-/// Builds a strategy that yields sequences of tool invocations.
-pub(crate) fn invocation_sequence_strategy(
+/// Draws a sequence of tool invocations with length in `len_range`.
+pub(crate) fn draw_invocation_sequence(
+    tc: &TestCase,
     tools: &[PreparedTool],
     predicate: Option<&ToolPredicate>,
     len_range: std::ops::RangeInclusive<usize>,
-) -> Result<BoxedStrategy<Vec<ToolInvocation>>, InvocationError> {
-    let invocation = invocation_strategy(tools, predicate)?;
-    Ok(proptest::collection::vec(invocation, len_range).boxed())
-}
-
-pub(crate) fn invocation_strategy_from_corpus(
-    tools: &[PreparedTool],
-    predicate: Option<&ToolPredicate>,
-    corpus: &ValueCorpus,
-    lenient_sourcing: bool,
-) -> Result<Option<BoxedStrategy<ToolInvocation>>, InvocationError> {
-    let mut strategies = Vec::new();
-    for tool in tools {
-        if let Some(strategy) = invocation_from_corpus(tool, predicate, corpus, lenient_sourcing) {
-            strategies.push(strategy.boxed());
-        }
-    }
-
-    if strategies.is_empty() {
-        return Ok(None);
-    }
-
-    let union = proptest::strategy::Union::new(strategies).boxed();
-    let mut runner = proptest::test_runner::TestRunner::deterministic();
-    if union.new_tree(&mut runner).is_err() {
+) -> Result<Vec<ToolInvocation>, InvocationError> {
+    if tools.is_empty() {
         return Err(InvocationError::NoEligibleTools);
     }
-    Ok(Some(union))
+    for tool in tools {
+        validate_input_object_schema(tool.input_schema.as_ref(), tool)?;
+    }
+
+    let mut collection = Collection::new(tc, *len_range.start(), Some(*len_range.end()));
+    let mut invocations = Vec::new();
+    while collection.more() {
+        invocations.push(draw_invocation(tc, tools, predicate)?);
+    }
+    Ok(invocations)
 }
 
-pub(crate) fn invocation_from_corpus_seeded(
+pub(crate) fn draw_invocation_from_corpus(
+    tc: &TestCase,
     tools: &[PreparedTool],
     predicate: Option<&ToolPredicate>,
     corpus: &ValueCorpus,
     lenient_sourcing: bool,
-    seed: u64,
 ) -> Result<Option<ToolInvocation>, InvocationError> {
     Ok(
-        invocation_plan_from_corpus_seeded(tools, predicate, corpus, lenient_sourcing, seed)?
+        draw_invocation_plan_from_corpus(tc, tools, predicate, corpus, lenient_sourcing)?
             .map(|(_tool_index, invocation)| invocation),
     )
 }
 
-pub(crate) fn invocation_plan_from_corpus_seeded(
+pub(crate) fn draw_invocation_plan_from_corpus(
+    tc: &TestCase,
     tools: &[PreparedTool],
     predicate: Option<&ToolPredicate>,
     corpus: &ValueCorpus,
     lenient_sourcing: bool,
-    seed: u64,
 ) -> Result<Option<(usize, ToolInvocation)>, InvocationError> {
     validate_state_machine_tools(tools)?;
-    let Some(strategy) =
-        invocation_plan_strategy_from_corpus(tools, predicate, corpus, lenient_sourcing)?
-    else {
-        return Ok(None);
-    };
-    let mut runner = seeded_test_runner(seed);
-    Ok(invocation_plan_from_strategy(&strategy, &mut runner))
-}
-
-fn invocation_plan_strategy_from_corpus(
-    tools: &[PreparedTool],
-    predicate: Option<&ToolPredicate>,
-    corpus: &ValueCorpus,
-    lenient_sourcing: bool,
-) -> Result<Option<BoxedStrategy<(usize, ToolInvocation)>>, InvocationError> {
-    let mut strategies: Vec<BoxedStrategy<(usize, ToolInvocation)>> = Vec::new();
+    let mut callable_tools: Vec<(usize, &PreparedTool, Vec<CallableBranch>)> = Vec::new();
     for (tool_index, tool) in tools.iter().enumerate() {
-        if let Some(strategy) = invocation_from_corpus(tool, predicate, corpus, lenient_sourcing) {
-            strategies.push(
-                strategy
-                    .prop_map(move |invocation| (tool_index, invocation))
-                    .boxed(),
-            );
+        if let Some(branches) = callable_branches_for_tool(tool, corpus, lenient_sourcing) {
+            callable_tools.push((tool_index, tool, branches));
         }
     }
 
-    if strategies.is_empty() {
+    if callable_tools.is_empty() {
         return Ok(None);
     }
 
-    let union = proptest::strategy::Union::new(strategies).boxed();
-    let mut runner = proptest::test_runner::TestRunner::deterministic();
-    if union.new_tree(&mut runner).is_err() {
-        return Err(InvocationError::NoEligibleTools);
-    }
-    Ok(Some(union))
-}
-
-fn invocation_from_strategy(
-    strategy: &BoxedStrategy<ToolInvocation>,
-    runner: &mut TestRunner,
-) -> Option<ToolInvocation> {
-    match strategy.new_tree(runner) {
-        Ok(tree) => Some(tree.current()),
-        Err(_) => None,
-    }
-}
-
-fn invocation_plan_from_strategy(
-    strategy: &BoxedStrategy<(usize, ToolInvocation)>,
-    runner: &mut TestRunner,
-) -> Option<(usize, ToolInvocation)> {
-    match strategy.new_tree(runner) {
-        Ok(tree) => Some(tree.current()),
-        Err(_) => None,
-    }
-}
-
-fn seeded_test_runner(seed: u64) -> TestRunner {
-    let config = ProptestConfig {
-        rng_algorithm: RngAlgorithm::ChaCha,
-        ..ProptestConfig::default()
+    let Some(predicate) = predicate else {
+        return draw_from_callable_tools(tc, &callable_tools).map(Some);
     };
-    let seed_bytes = seed_bytes(seed, 32);
-    let rng = TestRng::from_seed(config.rng_algorithm, &seed_bytes);
-    TestRunner::new_with_rng(config, rng)
-}
 
-fn seed_bytes(seed: u64, len: usize) -> Vec<u8> {
-    let bytes = seed.to_le_bytes();
-    let mut output = Vec::with_capacity(len);
-    while output.len() < len {
-        output.extend_from_slice(&bytes);
+    let max_attempts = 64.max(callable_tools.len() * 4);
+    for _ in 0..max_attempts {
+        tc.start_span(PREDICATE_ATTEMPT_SPAN_LABEL);
+        let (tool_index, invocation) = match draw_from_callable_tools(tc, &callable_tools) {
+            Ok(plan) => plan,
+            Err(error) => {
+                tc.stop_span(true);
+                return Err(error);
+            }
+        };
+        let input = invocation
+            .arguments
+            .clone()
+            .map(JsonValue::Object)
+            .unwrap_or(JsonValue::Null);
+        if predicate(invocation.name.as_ref(), &input) {
+            tc.stop_span(false);
+            return Ok(Some((tool_index, invocation)));
+        }
+        tc.stop_span(true);
     }
-    output.truncate(len);
-    output
+    Err(InvocationError::NoEligibleTools)
 }
 
-pub(crate) fn state_machine_sequence_strategy(
-    tools: &[PreparedTool],
-    predicate: Option<&ToolPredicate>,
-    config: &StateMachineConfig,
-    len_range: std::ops::RangeInclusive<usize>,
-) -> Result<BoxedStrategy<StateMachineSequence>, InvocationError> {
-    validate_state_machine_tools(tools)?;
-    let mut corpus = ValueCorpus::default();
-    corpus.seed_numbers(config.seed_numbers.clone());
-    corpus.seed_strings(config.seed_strings.clone());
-    let has_callable =
-        invocation_strategy_from_corpus(tools, predicate, &corpus, config.lenient_sourcing)?;
-    if has_callable.is_none() {
-        return Ok(Just(StateMachineSequence::empty()).boxed());
+fn draw_from_callable_branch(
+    tc: &TestCase,
+    branch: &CallableBranch,
+    tool: &PreparedTool,
+) -> Result<JsonObject, InvocationError> {
+    let mut map = JsonObject::new();
+    for prop in &branch.properties {
+        if prop.optional_toggle && !tc.draw_silent(gs::booleans()) {
+            continue;
+        }
+        let value = match &prop.source {
+            PropertySource::CorpusValues(values) => values[draw_index(tc, values.len())].clone(),
+            PropertySource::Schema(schema) => draw_schema_value(tc, schema, tool)?,
+        };
+        map.insert(prop.name.clone(), value);
     }
-
-    Ok(proptest::collection::vec(any::<u64>(), len_range)
-        .prop_map(|seeds| StateMachineSequence { seeds })
-        .boxed())
+    Ok(map)
 }
 
-fn validate_state_machine_tools(tools: &[PreparedTool]) -> Result<(), InvocationError> {
+fn draw_from_callable_tools(
+    tc: &TestCase,
+    callable_tools: &[(usize, &PreparedTool, Vec<CallableBranch>)],
+) -> Result<(usize, ToolInvocation), InvocationError> {
+    let tool_choice = draw_index(tc, callable_tools.len());
+    let (tool_index, tool, branches) = &callable_tools[tool_choice];
+    let branch_choice = draw_index(tc, branches.len());
+    let branch = &branches[branch_choice];
+    let map = draw_from_callable_branch(tc, branch, tool)?;
+
+    Ok((
+        *tool_index,
+        ToolInvocation {
+            name: tool.name.clone(),
+            arguments: Some(map),
+        },
+    ))
+}
+
+pub(crate) fn validate_state_machine_tools(tools: &[PreparedTool]) -> Result<(), InvocationError> {
     for tool in tools {
         let schema = tool.input_schema.as_ref();
-        match schema.get("type") {
-            Some(JsonValue::String(schema_type)) if schema_type == "object" => {}
-            Some(JsonValue::String(other)) => {
-                return Err(InvocationError::UnsupportedSchema {
-                    tool: tool.name.to_string(),
-                    reason: format!("inputSchema type must be object, got {other}"),
-                })
-            }
-            Some(_) => {
-                return Err(InvocationError::UnsupportedSchema {
-                    tool: tool.name.to_string(),
-                    reason: "inputSchema type must be a string".to_string(),
-                })
-            }
-            None => {
-                return Err(InvocationError::UnsupportedSchema {
-                    tool: tool.name.to_string(),
-                    reason: "inputSchema missing type".to_string(),
-                })
-            }
-        }
+        ensure_object_schema_type(schema, tool)?;
 
         let required_error = match schema.get("required") {
             Some(JsonValue::Array(required)) => match schema.get("properties") {
@@ -459,7 +396,7 @@ fn validate_state_machine_tools(tools: &[PreparedTool]) -> Result<(), Invocation
                         tool: tool.name.to_string(),
                         reason: format!("property '{name}' schema must be an object"),
                     })?;
-            if let Err(error) = schema_value_strategy(schema_object, tool) {
+            if let Err(error) = validate_schema_value(schema_object, tool) {
                 let detail = schema_error_detail(error);
                 let schema_json = JsonValue::Object(schema_object.clone()).to_string();
                 return Err(InvocationError::UnsupportedSchema {
@@ -472,6 +409,24 @@ fn validate_state_machine_tools(tools: &[PreparedTool]) -> Result<(), Invocation
         }
     }
     Ok(())
+}
+
+fn ensure_object_schema_type(schema: &JsonObject, tool: &Tool) -> Result<(), InvocationError> {
+    match schema.get("type") {
+        Some(JsonValue::String(schema_type)) if schema_type == "object" => Ok(()),
+        Some(JsonValue::String(other)) => Err(InvocationError::UnsupportedSchema {
+            tool: tool.name.to_string(),
+            reason: format!("inputSchema type must be object, got {other}"),
+        }),
+        Some(_) => Err(InvocationError::UnsupportedSchema {
+            tool: tool.name.to_string(),
+            reason: "inputSchema type must be a string".to_string(),
+        }),
+        None => Err(InvocationError::UnsupportedSchema {
+            tool: tool.name.to_string(),
+            reason: "inputSchema missing type".to_string(),
+        }),
+    }
 }
 
 fn schema_error_detail(error: InvocationError) -> String {
@@ -488,48 +443,29 @@ fn missing_properties_required_error(tool: &PreparedTool) -> InvocationError {
     }
 }
 
-fn invocation_from_corpus(
-    tool: &PreparedTool,
-    predicate: Option<&ToolPredicate>,
-    corpus: &ValueCorpus,
-    lenient_sourcing: bool,
-) -> Option<BoxedStrategy<ToolInvocation>> {
-    let strategy = invocation_from_corpus_unfiltered(tool, corpus, lenient_sourcing)?;
-    let predicate = predicate.cloned();
-    let tool_name = tool.name.clone();
-    if predicate.is_none() {
-        return Some(strategy);
-    }
-    Some(
-        strategy
-            .prop_filter_map("predicate rejected tool input", move |invocation| {
-                let allowed = predicate.as_ref().is_some_and(|predicate| {
-                    let input = invocation
-                        .arguments
-                        .clone()
-                        .map(JsonValue::Object)
-                        .unwrap_or(JsonValue::Null);
-                    predicate(tool_name.as_ref(), &input)
-                });
-                if allowed {
-                    Some(invocation)
-                } else {
-                    record_reject_context(format!(
-                        "predicate rejected tool '{}'",
-                        tool_name.as_ref()
-                    ));
-                    None
-                }
-            })
-            .boxed(),
-    )
+#[derive(Clone, Debug)]
+enum PropertySource {
+    CorpusValues(Vec<JsonValue>),
+    Schema(JsonObject),
 }
 
-fn invocation_from_corpus_unfiltered(
+#[derive(Clone, Debug)]
+struct CallableProperty {
+    name: String,
+    source: PropertySource,
+    optional_toggle: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CallableBranch {
+    properties: Vec<CallableProperty>,
+}
+
+fn callable_branches_for_tool(
     tool: &PreparedTool,
     corpus: &ValueCorpus,
     lenient_sourcing: bool,
-) -> Option<BoxedStrategy<ToolInvocation>> {
+) -> Option<Vec<CallableBranch>> {
     let schema = tool.input_schema.as_ref();
     match schema_object_union_branches(schema, tool) {
         Ok(Some((kind, branches, base))) => {
@@ -541,10 +477,10 @@ fn invocation_from_corpus_unfiltered(
                 required_sets.push(required_key_set(&merged));
                 merged_branches.push(merged);
             }
-            let mut strategies = Vec::new();
+            let mut callable = Vec::new();
             for (idx, merged) in merged_branches.into_iter().enumerate() {
                 let forbidden = forbidden_keys_for_oneof(kind, &required_sets, idx);
-                if let Some(strategy) = invocation_from_corpus_for_schema(
+                if let Some(branch) = callable_branch_for_schema(
                     tool,
                     &merged,
                     corpus,
@@ -552,35 +488,35 @@ fn invocation_from_corpus_unfiltered(
                     &forbidden,
                     lenient_sourcing,
                 ) {
-                    strategies.push(strategy);
+                    callable.push(branch);
                 }
             }
-            if strategies.is_empty() {
+            if callable.is_empty() {
                 return None;
             }
-            let union = proptest::strategy::Union::new(strategies).boxed();
-            return Some(union);
+            return Some(callable);
         }
         Ok(None) => {}
         Err(_) => return None,
     }
 
     let omit_keys = HashSet::new();
-    invocation_from_corpus_for_schema(tool, schema, corpus, false, &omit_keys, lenient_sourcing)
+    callable_branch_for_schema(tool, schema, corpus, false, &omit_keys, lenient_sourcing)
+        .map(|branch| vec![branch])
 }
 
-fn invocation_from_corpus_for_schema(
+fn callable_branch_for_schema(
     tool: &PreparedTool,
     schema: &JsonObject,
     corpus: &ValueCorpus,
     omit_optional: bool,
     omit_keys: &HashSet<String>,
     lenient_sourcing: bool,
-) -> Option<BoxedStrategy<ToolInvocation>> {
+) -> Option<CallableBranch> {
     if schema.get("$ref").is_some() || schema.get("allOf").is_some() {
         let resolved = resolve_object_schema(schema, tool).ok()?;
         if &resolved != schema {
-            return invocation_from_corpus_for_schema(
+            return callable_branch_for_schema(
                 tool,
                 &resolved,
                 corpus,
@@ -603,79 +539,54 @@ fn invocation_from_corpus_for_schema(
             if missing_required {
                 return None;
             }
-            let invocation = ToolInvocation {
-                name: tool.name.clone(),
-                arguments: Some(JsonObject::new()),
-            };
-            return Some(Just(invocation).boxed());
+            return Some(CallableBranch {
+                properties: Vec::new(),
+            });
         }
     };
 
     let required_keys = required_key_set(schema);
-
-    let mut property_strategies = Vec::with_capacity(properties.len());
+    let mut callable_props = Vec::with_capacity(properties.len());
     for (name, schema_value) in properties {
         let schema_object = schema_value.as_object()?;
         let required = required_keys.contains(name);
         let allow_schema_fallback = lenient_sourcing || omit_optional;
-        match property_strategy_from_corpus(
+        match property_source_from_corpus(
             schema_object,
             required,
             corpus,
             tool,
             allow_schema_fallback,
         ) {
-            PropertyOutcome::Include(strategy) => {
-                let strategy = if omit_optional && !required {
-                    prop_oneof![Just(None), strategy.prop_map(Some)].boxed()
+            PropertyOutcome::Include(source) => {
+                if omit_optional && !required {
+                    callable_props.push(CallableProperty {
+                        name: name.clone(),
+                        source,
+                        optional_toggle: true,
+                    });
                 } else if omit_keys.contains(name) && !required {
-                    Just(None).boxed()
+                    continue;
                 } else {
-                    strategy.prop_map(Some).boxed()
-                };
-                property_strategies.push((name.clone(), strategy));
+                    callable_props.push(CallableProperty {
+                        name: name.clone(),
+                        source,
+                        optional_toggle: false,
+                    });
+                }
             }
             PropertyOutcome::Omit => {}
             PropertyOutcome::MissingRequired => return None,
         }
     }
 
-    let mut strategy: BoxedStrategy<Vec<(String, Option<JsonValue>)>> = Just(Vec::new()).boxed();
-    for (name, value_strategy) in property_strategies {
-        strategy = strategy
-            .prop_flat_map(move |entries| {
-                let name = name.clone();
-                let value_strategy = value_strategy.clone();
-                value_strategy.prop_map(move |value| {
-                    let mut next = entries.clone();
-                    next.push((name.clone(), value));
-                    next
-                })
-            })
-            .boxed();
-    }
-
-    let tool_name = tool.name.clone();
-    Some(
-        strategy
-            .prop_map(move |entries| {
-                let mut map = JsonObject::new();
-                for (name, value) in entries {
-                    if let Some(value) = value {
-                        map.insert(name, value);
-                    }
-                }
-                ToolInvocation {
-                    name: tool_name.clone(),
-                    arguments: Some(map),
-                }
-            })
-            .boxed(),
-    )
+    Some(CallableBranch {
+        properties: callable_props,
+    })
 }
 
 enum PropertyOutcome {
-    Include(BoxedStrategy<JsonValue>),
+    Include(PropertySource),
     Omit,
     MissingRequired,
 }
@@ -696,7 +607,23 @@ pub(crate) enum UncallableReason {
     RequiredValue,
 }
 
-fn property_strategy_from_corpus(
+fn corpus_fallback_or_missing(
+    schema: &JsonObject,
+    required: bool,
+    tool: &PreparedTool,
+    lenient_sourcing: bool,
+) -> PropertyOutcome {
+    if !required {
+        return PropertyOutcome::Omit;
+    }
+    if lenient_sourcing && validate_schema_value(schema, tool).is_ok() {
+        PropertyOutcome::Include(PropertySource::Schema(schema.clone()))
+    } else {
+        PropertyOutcome::MissingRequired
+    }
+}
+
+fn property_source_from_corpus(
     schema: &JsonObject,
     required: bool,
     corpus: &ValueCorpus,
@@ -704,8 +631,8 @@ fn property_strategy_from_corpus(
     lenient_sourcing: bool,
 ) -> PropertyOutcome {
     if schema.get("enum").is_some() {
-        return match schema_value_strategy(schema, tool) {
-            Ok(strategy) => PropertyOutcome::Include(strategy),
+        return match validate_schema_value(schema, tool) {
+            Ok(()) => PropertyOutcome::Include(PropertySource::Schema(schema.clone())),
             Err(_) => {
                 if required {
                     PropertyOutcome::MissingRequired
@@ -724,20 +651,10 @@ fn property_strategy_from_corpus(
                 .filter(|value| schema_violations(schema, value, tool.patterns()).is_empty())
                 .collect::<Vec<_>>();
             if values.is_empty() {
-                return if required {
-                    if lenient_sourcing {
-                        match schema_value_strategy(schema, tool) {
-                            Ok(strategy) => PropertyOutcome::Include(strategy),
-                            Err(_) => PropertyOutcome::MissingRequired,
-                        }
-                    } else {
-                        PropertyOutcome::MissingRequired
-                    }
-                } else {
-                    PropertyOutcome::Omit
-                };
+                corpus_fallback_or_missing(schema, required, tool, lenient_sourcing)
+            } else {
+                PropertyOutcome::Include(PropertySource::CorpusValues(values))
             }
-            PropertyOutcome::Include(proptest::sample::select(values).boxed())
         }
         Some(SchemaType::Integer) => {
             let values = corpus
@@ -747,20 +664,10 @@ fn property_strategy_from_corpus(
                 .filter(|value| schema_violations(schema, value, tool.patterns()).is_empty())
                 .collect::<Vec<_>>();
             if values.is_empty() {
-                return if required {
-                    if lenient_sourcing {
-                        match schema_value_strategy(schema, tool) {
-                            Ok(strategy) => PropertyOutcome::Include(strategy),
-                            Err(_) => PropertyOutcome::MissingRequired,
-                        }
-                    } else {
-                        PropertyOutcome::MissingRequired
-                    }
-                } else {
-                    PropertyOutcome::Omit
-                };
+                corpus_fallback_or_missing(schema, required, tool, lenient_sourcing)
+            } else {
+                PropertyOutcome::Include(PropertySource::CorpusValues(values))
             }
-            PropertyOutcome::Include(proptest::sample::select(values).boxed())
         }
         Some(SchemaType::Number) => {
             let values = corpus
@@ -770,23 +677,13 @@ fn property_strategy_from_corpus(
                 .filter(|value| schema_violations(schema, value, tool.patterns()).is_empty())
                 .collect::<Vec<_>>();
             if values.is_empty() {
-                return if required {
-                    if lenient_sourcing {
-                        match schema_value_strategy(schema, tool) {
-                            Ok(strategy) => PropertyOutcome::Include(strategy),
-                            Err(_) => PropertyOutcome::MissingRequired,
-                        }
-                    } else {
-                        PropertyOutcome::MissingRequired
-                    }
-                } else {
-                    PropertyOutcome::Omit
-                };
+                corpus_fallback_or_missing(schema, required, tool, lenient_sourcing)
+            } else {
+                PropertyOutcome::Include(PropertySource::CorpusValues(values))
             }
-            PropertyOutcome::Include(proptest::sample::select(values).boxed())
         }
-        _ => match schema_value_strategy(schema, tool) {
-            Ok(strategy) => PropertyOutcome::Include(strategy),
+        None => match validate_schema_value(schema, tool) {
+            Ok(()) => PropertyOutcome::Include(PropertySource::Schema(schema.clone())),
             Err(_) => PropertyOutcome::MissingRequired,
         },
     }
@@ -822,6 +719,26 @@ fn schema_type_hint(schema: &JsonObject) -> Option<SchemaType> {
         }
     }
     None
+}
+
+fn uncallable_scalar_reason(
+    has_match: bool,
+    schema_object: &JsonObject,
+    tool: &PreparedTool,
+    lenient_sourcing: bool,
+    missing_reason: UncallableReason,
+) -> Option<UncallableReason> {
+    if has_match {
+        None
+    } else if lenient_sourcing {
+        validate_schema_value(schema_object, tool)
+            .err()
+            .map(|_| UncallableReason::RequiredValue)
+    } else if validate_schema_value(schema_object, tool).is_err() {
+        Some(UncallableReason::RequiredValue)
+    } else {
+        Some(missing_reason)
+    }
 }
 
 pub(crate) fn uncallable_reason(
@@ -864,7 +781,7 @@ pub(crate) fn uncallable_reason(
             return Some(UncallableReason::RequiredValue);
         };
         if schema_object.get("enum").is_some() {
-            if schema_value_strategy(schema_object, tool).is_err() {
+            if validate_schema_value(schema_object, tool).is_err() {
                 return Some(UncallableReason::RequiredValue);
             }
             continue;
@@ -878,17 +795,13 @@ pub(crate) fn uncallable_reason(
                     .any(|value| {
                         schema_violations(schema_object, &value, tool.patterns()).is_empty()
                     });
-                if has_match {
-                    None
-                } else if lenient_sourcing {
-                    schema_value_strategy(schema_object, tool)
-                        .err()
-                        .map(|_| UncallableReason::RequiredValue)
-                } else if schema_value_strategy(schema_object, tool).is_err() {
-                    Some(UncallableReason::RequiredValue)
-                } else {
-                    Some(UncallableReason::String)
-                }
+                uncallable_scalar_reason(
+                    has_match,
+                    schema_object,
+                    tool,
+                    lenient_sourcing,
+                    UncallableReason::String,
+                )
             }
             Some(SchemaType::Integer) => {
                 let has_match = corpus
@@ -898,17 +811,13 @@ pub(crate) fn uncallable_reason(
                     .any(|value| {
                         schema_violations(schema_object, &value, tool.patterns()).is_empty()
                     });
-                if has_match {
-                    None
-                } else if lenient_sourcing {
-                    schema_value_strategy(schema_object, tool)
-                        .err()
-                        .map(|_| UncallableReason::RequiredValue)
-                } else if schema_value_strategy(schema_object, tool).is_err() {
-                    Some(UncallableReason::RequiredValue)
-                } else {
-                    Some(UncallableReason::Integer)
-                }
+                uncallable_scalar_reason(
+                    has_match,
+                    schema_object,
+                    tool,
+                    lenient_sourcing,
+                    UncallableReason::Integer,
+                )
             }
             Some(SchemaType::Number) => {
                 let has_match = corpus
@@ -918,19 +827,15 @@ pub(crate) fn uncallable_reason(
                     .any(|value| {
                         schema_violations(schema_object, &value, tool.patterns()).is_empty()
                     });
-                if has_match {
-                    None
-                } else if lenient_sourcing {
-                    schema_value_strategy(schema_object, tool)
-                        .err()
-                        .map(|_| UncallableReason::RequiredValue)
-                } else if schema_value_strategy(schema_object, tool).is_err() {
-                    Some(UncallableReason::RequiredValue)
-                } else {
-                    Some(UncallableReason::Number)
-                }
+                uncallable_scalar_reason(
+                    has_match,
+                    schema_object,
+                    tool,
+                    lenient_sourcing,
+                    UncallableReason::Number,
+                )
             }
-            None => schema_value_strategy(schema_object, tool)
+            None => validate_schema_value(schema_object, tool)
                 .err()
                 .map(|_| UncallableReason::RequiredValue),
         };
@@ -942,47 +847,100 @@ pub(crate) fn uncallable_reason(
     None
 }
 
-fn input_object_strategy(
-    tool: &PreparedTool,
-) -> Result<BoxedStrategy<JsonObject>, InvocationError> {
-    let omit_keys = HashSet::new();
-    input_object_strategy_for_schema(tool.input_schema.as_ref(), tool, false, &omit_keys)
+fn property_schema_object<'a>(
+    name: &str,
+    schema_value: &'a JsonValue,
+    tool: &Tool,
+) -> Result<&'a JsonObject, InvocationError> {
+    schema_value
+        .as_object()
+        .ok_or_else(|| InvocationError::UnsupportedSchema {
+            tool: tool.name.to_string(),
+            reason: format!("property '{name}' schema must be an object"),
+        })
 }
 
-fn input_object_strategy_for_schema(
+fn input_object_properties<'a>(
+    schema: &'a JsonObject,
+    tool: &PreparedTool,
+) -> Result<Option<&'a JsonObject>, InvocationError> {
+    let Some(properties_value) = schema.get("properties") else {
+        if let Some(JsonValue::Array(required)) = schema.get("required") {
+            if !required.is_empty() {
+                return Err(missing_properties_required_error(tool));
+            }
+        }
+        return Ok(None);
+    };
+    let Some(properties) = properties_value.as_object() else {
+        return Err(InvocationError::UnsupportedSchema {
+            tool: tool.name.to_string(),
+            reason: "inputSchema properties must be an object".to_string(),
+        });
+    };
+    let required_keys = required_key_set(schema);
+    if !required_keys.iter().all(|key| properties.contains_key(key)) {
+        return Err(InvocationError::UnsupportedSchema {
+            tool: tool.name.to_string(),
+            reason: "inputSchema required must reference known properties".to_string(),
+        });
+    }
+    Ok(Some(properties))
+}
+
+fn validate_input_object_schema(
+    schema: &JsonObject,
+    tool: &PreparedTool,
+) -> Result<(), InvocationError> {
+    if schema.get("$ref").is_some() || schema.get("allOf").is_some() {
+        let resolved = resolve_object_schema(schema, tool)?;
+        if &resolved != schema {
+            return validate_input_object_schema(&resolved, tool);
+        }
+    }
+
+    ensure_object_schema_type(schema, tool)?;
+
+    if let Some((_kind, branches, base)) = schema_object_union_branches(schema, tool)? {
+        for branch in branches {
+            let merged = merge_object_schema(&base, &branch);
+            validate_input_object_schema(&merged, tool)?;
+        }
+        return Ok(());
+    }
+
+    let Some(properties) = input_object_properties(schema, tool)? else {
+        return Ok(());
+    };
+
+    for (name, schema_value) in properties {
+        let schema_object = property_schema_object(name, schema_value, tool)?;
+        validate_schema_value(schema_object, tool)?;
+    }
+
+    Ok(())
+}
+
+fn draw_input_object(tc: &TestCase, tool: &PreparedTool) -> Result<JsonObject, InvocationError> {
+    let omit_keys = HashSet::new();
+    draw_input_object_for_schema(tc, tool.input_schema.as_ref(), tool, false, &omit_keys)
+}
+
+fn draw_input_object_for_schema(
+    tc: &TestCase,
     schema: &JsonObject,
     tool: &PreparedTool,
     omit_optional: bool,
     omit_keys: &HashSet<String>,
-) -> Result<BoxedStrategy<JsonObject>, InvocationError> {
+) -> Result<JsonObject, InvocationError> {
     if schema.get("$ref").is_some() || schema.get("allOf").is_some() {
         let resolved = resolve_object_schema(schema, tool)?;
         if &resolved != schema {
-            return input_object_strategy_for_schema(&resolved, tool, omit_optional, omit_keys);
+            return draw_input_object_for_schema(tc, &resolved, tool, omit_optional, omit_keys);
         }
     }
 
-    match schema.get("type") {
-        Some(JsonValue::String(schema_type)) if schema_type == "object" => {}
-        Some(JsonValue::String(other)) => {
-            return Err(InvocationError::UnsupportedSchema {
-                tool: tool.name.to_string(),
-                reason: format!("inputSchema type must be object, got {other}"),
-            })
-        }
-        Some(_) => {
-            return Err(InvocationError::UnsupportedSchema {
-                tool: tool.name.to_string(),
-                reason: "inputSchema type must be a string".to_string(),
-            })
-        }
-        None => {
-            return Err(InvocationError::UnsupportedSchema {
-                tool: tool.name.to_string(),
-                reason: "inputSchema missing type".to_string(),
-            })
-        }
-    }
+    ensure_object_schema_type(schema, tool)?;
 
     if let Some((kind, branches, base)) = schema_object_union_branches(schema, tool)? {
         let omit_optional = matches!(kind, ObjectUnionKind::OneOf);
@@ -993,116 +951,199 @@ fn input_object_strategy_for_schema(
             required_sets.push(required_key_set(&merged));
             merged_branches.push(merged);
         }
-        let mut strategies = Vec::with_capacity(merged_branches.len());
-        for (idx, merged) in merged_branches.into_iter().enumerate() {
-            let forbidden = forbidden_keys_for_oneof(kind, &required_sets, idx);
-            strategies.push(input_object_strategy_for_schema(
-                &merged,
-                tool,
-                omit_optional,
-                &forbidden,
-            )?);
-        }
-        let union = proptest::strategy::Union::new(strategies).boxed();
-        return Ok(union);
+        let idx = draw_index(tc, merged_branches.len());
+        let forbidden = forbidden_keys_for_oneof(kind, &required_sets, idx);
+        return draw_input_object_for_schema(
+            tc,
+            &merged_branches[idx],
+            tool,
+            omit_optional,
+            &forbidden,
+        );
     }
 
-    let properties = match schema.get("properties") {
-        Some(JsonValue::Object(map)) => map,
-        Some(_) => {
-            return Err(InvocationError::UnsupportedSchema {
-                tool: tool.name.to_string(),
-                reason: "inputSchema properties must be an object".to_string(),
-            })
-        }
-        None => {
-            if let Some(JsonValue::Array(required)) = schema.get("required") {
-                if !required.is_empty() {
-                    return Err(InvocationError::UnsupportedSchema {
-                        tool: tool.name.to_string(),
-                        reason: "inputSchema required must be empty when no properties exist"
-                            .to_string(),
-                    });
-                }
-            }
-            return Ok(Just(JsonObject::new()).boxed());
-        }
+    let Some(properties) = input_object_properties(schema, tool)? else {
+        return Ok(JsonObject::new());
     };
 
     let required_keys = required_key_set(schema);
-
-    if !required_keys.iter().all(|key| properties.contains_key(key)) {
-        return Err(InvocationError::UnsupportedSchema {
-            tool: tool.name.to_string(),
-            reason: "inputSchema required must reference known properties".to_string(),
-        });
-    }
-
-    let mut property_strategies = Vec::with_capacity(properties.len());
+    let mut map = JsonObject::new();
     for (name, schema_value) in properties {
-        let schema_object =
-            schema_value
-                .as_object()
-                .ok_or_else(|| InvocationError::UnsupportedSchema {
-                    tool: tool.name.to_string(),
-                    reason: format!("property '{name}' schema must be an object"),
-                })?;
-        let strategy = schema_value_strategy(schema_object, tool)?;
+        let schema_object = property_schema_object(name, schema_value, tool)?;
         let required = required_keys.contains(name);
-        let strategy = if omit_optional && !required {
-            prop_oneof![Just(None), strategy.prop_map(Some)].boxed()
-        } else if omit_keys.contains(name) && !required {
-            Just(None).boxed()
-        } else {
-            strategy.prop_map(Some).boxed()
-        };
-        property_strategies.push((name.clone(), strategy));
+        if omit_optional && !required && !tc.draw_silent(gs::booleans()) {
+            continue;
+        }
+        if !omit_optional && omit_keys.contains(name) && !required {
+            continue;
+        }
+        let value = draw_schema_value(tc, schema_object, tool)?;
+        map.insert(name.clone(), value);
     }
-
-    let mut strategy: BoxedStrategy<Vec<(String, Option<JsonValue>)>> = Just(Vec::new()).boxed();
-    for (name, value_strategy) in property_strategies {
-        strategy = strategy
-            .prop_flat_map(move |entries| {
-                let name = name.clone();
-                let value_strategy = value_strategy.clone();
-                value_strategy.prop_map(move |value| {
-                    let mut next = entries.clone();
-                    next.push((name.clone(), value));
-                    next
-                })
-            })
-            .boxed();
-    }
-
-    Ok(strategy
-        .prop_map(|entries| {
-            let mut map = JsonObject::new();
-            for (name, value) in entries {
-                if let Some(value) = value {
-                    map.insert(name, value);
-                }
-            }
-            map
-        })
-        .boxed())
+    Ok(map)
 }
 
-fn schema_value_strategy(
+fn string_length_bounds(
     schema: &JsonObject,
     tool: &PreparedTool,
-) -> Result<BoxedStrategy<JsonValue>, InvocationError> {
+) -> Result<(usize, usize), InvocationError> {
+    let min_length = schema
+        .get("minLength")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0) as usize;
+    let max_length = schema
+        .get("maxLength")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(16) as usize;
+    if max_length < min_length {
+        return Err(InvocationError::UnsupportedSchema {
+            tool: tool.name.to_string(),
+            reason: "maxLength must be >= minLength".to_string(),
+        });
+    }
+    Ok((min_length, max_length))
+}
+
+fn compiled_generation_pattern<'a>(
+    pattern: &str,
+    tool: &'a PreparedTool,
+) -> Result<&'a CompiledGenerationPattern, InvocationError> {
+    let compiled =
+        tool.patterns()
+            .pattern(pattern)
+            .ok_or_else(|| InvocationError::UnsupportedSchema {
+                tool: tool.name.to_string(),
+                reason: "pattern was not compiled".to_string(),
+            })?;
+    compiled
+        .generation
+        .as_ref()
+        .map_err(|error| InvocationError::UnsupportedSchema {
+            tool: tool.name.to_string(),
+            reason: error.reason(),
+        })
+}
+
+fn number_bounds(
+    schema: &JsonObject,
+    tool: &PreparedTool,
+) -> Result<(Option<f64>, Option<f64>), InvocationError> {
+    let minimum = schema.get("minimum").and_then(JsonValue::as_f64);
+    let maximum = schema.get("maximum").and_then(JsonValue::as_f64);
+    if let (Some(minimum), Some(maximum)) = (minimum, maximum) {
+        if maximum < minimum {
+            return Err(InvocationError::UnsupportedSchema {
+                tool: tool.name.to_string(),
+                reason: "maximum must be >= minimum".to_string(),
+            });
+        }
+    }
+    Ok((minimum, maximum))
+}
+
+fn integer_bounds(schema: &JsonObject, tool: &PreparedTool) -> Result<(i64, i64), InvocationError> {
+    let minimum = schema.get("minimum").and_then(JsonValue::as_f64);
+    let maximum = schema.get("maximum").and_then(JsonValue::as_f64);
+    let min_bound = minimum.map(|value| value.ceil() as i64).unwrap_or(i64::MIN);
+    let max_bound = maximum
+        .map(|value| value.floor() as i64)
+        .unwrap_or(i64::MAX);
+    if max_bound < min_bound {
+        return Err(InvocationError::UnsupportedSchema {
+            tool: tool.name.to_string(),
+            reason: "maximum must be >= minimum".to_string(),
+        });
+    }
+    Ok((min_bound, max_bound))
+}
+
+fn array_bounds_and_items<'a>(
+    schema: &'a JsonObject,
+    tool: &PreparedTool,
+) -> Result<(usize, usize, &'a JsonObject), InvocationError> {
+    let min_items = schema
+        .get("minItems")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0) as usize;
+    let max_items = schema
+        .get("maxItems")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(4) as usize;
+    if max_items < min_items {
+        return Err(InvocationError::UnsupportedSchema {
+            tool: tool.name.to_string(),
+            reason: "maxItems must be >= minItems".to_string(),
+        });
+    }
+    let item_schema = schema
+        .get("items")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| InvocationError::UnsupportedSchema {
+            tool: tool.name.to_string(),
+            reason: "array schema must include object-valued items".to_string(),
+        })?;
+    Ok((min_items, max_items, item_schema))
+}
+
+fn schema_type_str<'a>(
+    schema: &'a JsonObject,
+    tool: &PreparedTool,
+) -> Result<&'a str, InvocationError> {
+    schema
+        .get("type")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| InvocationError::UnsupportedSchema {
+            tool: tool.name.to_string(),
+            reason: "schema type must be a string or array of strings".to_string(),
+        })
+}
+
+fn nested_object_properties<'a>(
+    schema: &'a JsonObject,
+    tool: &Tool,
+) -> Result<Option<&'a JsonObject>, InvocationError> {
+    if let Some(properties) = schema.get("properties").and_then(JsonValue::as_object) {
+        if let Some(JsonValue::Array(required)) = schema.get("required") {
+            let required_keys = required
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .collect::<Vec<_>>();
+            if !required_keys
+                .iter()
+                .all(|key| properties.contains_key(*key))
+            {
+                return Err(InvocationError::UnsupportedSchema {
+                    tool: tool.name.to_string(),
+                    reason: "required must reference known properties".to_string(),
+                });
+            }
+        }
+        return Ok(Some(properties));
+    }
+    if let Some(JsonValue::Array(required)) = schema.get("required") {
+        if !required.is_empty() {
+            return Err(InvocationError::UnsupportedSchema {
+                tool: tool.name.to_string(),
+                reason: "required must be empty when no properties exist".to_string(),
+            });
+        }
+    }
+    Ok(None)
+}
+
+fn validate_schema_value(schema: &JsonObject, tool: &PreparedTool) -> Result<(), InvocationError> {
     if let Some(resolved) = resolve_schema_ref(schema, tool)? {
-        return schema_value_strategy(&resolved, tool);
+        return validate_schema_value(&resolved, tool);
     }
     if schema.get("allOf").is_some() {
         let resolved = resolve_object_schema(schema, tool)?;
         if &resolved != schema {
-            return schema_value_strategy(&resolved, tool);
+            return validate_schema_value(&resolved, tool);
         }
     }
 
-    if let Some(value) = schema.get("const") {
-        return Ok(Just(value.clone()).boxed());
+    if schema.get("const").is_some() {
+        return Ok(());
     }
 
     if let Some(JsonValue::Array(values)) = schema.get("enum") {
@@ -1112,214 +1153,153 @@ fn schema_value_strategy(
                 reason: "enum must include at least one value".to_string(),
             });
         }
-        return Ok(proptest::sample::select(values.clone())
-            .prop_map(|value| value)
-            .boxed());
+        return Ok(());
     }
 
     if let Some(branches) = schema_union_branches_for_generation(schema, tool)? {
-        let mut strategies = Vec::with_capacity(branches.len());
         for branch in branches {
-            strategies.push(schema_value_strategy(&branch, tool)?);
+            validate_schema_value(&branch, tool)?;
         }
-        let union = proptest::strategy::Union::new(strategies).boxed();
-        return Ok(union);
+        return Ok(());
     }
 
-    let schema_type = schema
-        .get("type")
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| InvocationError::UnsupportedSchema {
-            tool: tool.name.to_string(),
-            reason: "schema type must be a string or array of strings".to_string(),
-        })?;
-
-    match schema_type {
+    match schema_type_str(schema, tool)? {
         "string" => {
-            let min_length = schema
-                .get("minLength")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0) as usize;
-            let max_length = schema
-                .get("maxLength")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(16) as usize;
-            if max_length < min_length {
-                return Err(InvocationError::UnsupportedSchema {
-                    tool: tool.name.to_string(),
-                    reason: "maxLength must be >= minLength".to_string(),
-                });
-            }
-
+            let _ = string_length_bounds(schema, tool)?;
             if let Some(pattern) = schema.get("pattern").and_then(JsonValue::as_str) {
-                let compiled = tool.patterns().pattern(pattern).ok_or_else(|| {
-                    InvocationError::UnsupportedSchema {
-                        tool: tool.name.to_string(),
-                        reason: "pattern was not compiled".to_string(),
+                let _ = compiled_generation_pattern(pattern, tool)?;
+            }
+            Ok(())
+        }
+        "number" => {
+            let _ = number_bounds(schema, tool)?;
+            Ok(())
+        }
+        "integer" => {
+            let _ = integer_bounds(schema, tool)?;
+            Ok(())
+        }
+        "boolean" | "null" => Ok(()),
+        "array" => {
+            let (_min_items, _max_items, item_schema) = array_bounds_and_items(schema, tool)?;
+            validate_schema_value(item_schema, tool)
+        }
+        "object" => {
+            if let Some(properties) = nested_object_properties(schema, tool)? {
+                for (name, schema_value) in properties {
+                    let schema_object = property_schema_object(name, schema_value, tool)?;
+                    validate_schema_value(schema_object, tool)?;
+                }
+            }
+            Ok(())
+        }
+        other => Err(InvocationError::UnsupportedSchema {
+            tool: tool.name.to_string(),
+            reason: format!("unsupported schema type '{other}'"),
+        }),
+    }
+}
+
+fn draw_schema_value(
+    tc: &TestCase,
+    schema: &JsonObject,
+    tool: &PreparedTool,
+) -> Result<JsonValue, InvocationError> {
+    if let Some(resolved) = resolve_schema_ref(schema, tool)? {
+        return draw_schema_value(tc, &resolved, tool);
+    }
+    if schema.get("allOf").is_some() {
+        let resolved = resolve_object_schema(schema, tool)?;
+        if &resolved != schema {
+            return draw_schema_value(tc, &resolved, tool);
+        }
+    }
+
+    if let Some(value) = schema.get("const") {
+        return Ok(value.clone());
+    }
+
+    if let Some(JsonValue::Array(values)) = schema.get("enum") {
+        if values.is_empty() {
+            return Err(InvocationError::UnsupportedSchema {
+                tool: tool.name.to_string(),
+                reason: "enum must include at least one value".to_string(),
+            });
+        }
+        return Ok(values[draw_index(tc, values.len())].clone());
+    }
+
+    if let Some(branches) = schema_union_branches_for_generation(schema, tool)? {
+        let idx = draw_index(tc, branches.len());
+        return draw_schema_value(tc, &branches[idx], tool);
+    }
+
+    match schema_type_str(schema, tool)? {
+        "string" => {
+            let (min_length, max_length) = string_length_bounds(schema, tool)?;
+            if let Some(pattern) = schema.get("pattern").and_then(JsonValue::as_str) {
+                let generation = compiled_generation_pattern(pattern, tool)?;
+                for _ in 0..MAX_PATTERN_LENGTH_ATTEMPTS {
+                    tc.start_span(PATTERN_ATTEMPT_SPAN_LABEL);
+                    let candidate = tc.draw_silent(&*generation.generator);
+                    let len = candidate.chars().count();
+                    if len >= min_length && len <= max_length {
+                        tc.stop_span(false);
+                        return Ok(JsonValue::String(candidate));
                     }
-                })?;
-                let generation = compiled.generation.as_ref().map_err(|error| {
-                    InvocationError::UnsupportedSchema {
-                        tool: tool.name.to_string(),
-                        reason: error.reason(),
-                    }
-                })?;
-                let strategy =
-                    proptest::string::string_regex_parsed(&generation.hir).map_err(|err| {
-                        InvocationError::UnsupportedSchema {
-                            tool: tool.name.to_string(),
-                            reason: format!("pattern must be a valid regex: {err}"),
-                        }
-                    })?;
-                Ok(strategy
-                    .prop_filter("string length out of bounds", move |value| {
-                        let len = value.chars().count();
-                        len >= min_length && len <= max_length
-                    })
-                    .prop_map(JsonValue::String)
-                    .boxed())
+                    tc.stop_span(true);
+                }
+                Err(InvocationError::UnsupportedSchema {
+                    tool: tool.name.to_string(),
+                    reason: "pattern could not satisfy string length bounds".to_string(),
+                })
             } else {
-                Ok(
-                    proptest::collection::vec(proptest::char::any(), min_length..=max_length)
-                        .prop_map(|chars| JsonValue::String(chars.into_iter().collect()))
-                        .boxed(),
-                )
+                let value = tc.draw_silent(gs::text().min_size(min_length).max_size(max_length));
+                Ok(JsonValue::String(value))
             }
         }
         "number" => {
-            let minimum = schema.get("minimum").and_then(JsonValue::as_f64);
-            let maximum = schema.get("maximum").and_then(JsonValue::as_f64);
-            if let (Some(minimum), Some(maximum)) = (minimum, maximum) {
-                if maximum < minimum {
-                    return Err(InvocationError::UnsupportedSchema {
-                        tool: tool.name.to_string(),
-                        reason: "maximum must be >= minimum".to_string(),
-                    });
-                }
+            let (minimum, maximum) = number_bounds(schema, tool)?;
+            let mut generator = gs::floats::<f64>().allow_nan(false).allow_infinity(false);
+            if let Some(minimum) = minimum {
+                generator = generator.min_value(minimum);
             }
-            let strategy = if minimum.is_some() || maximum.is_some() {
-                let min = minimum.unwrap_or(f64::NEG_INFINITY);
-                let max = maximum.unwrap_or(f64::INFINITY);
-                proptest::num::f64::NORMAL
-                    .prop_map(move |value| JsonValue::from(value.clamp(min, max)))
-                    .boxed()
-            } else {
-                proptest::num::f64::NORMAL.prop_map(JsonValue::from).boxed()
-            };
-            Ok(strategy)
+            if let Some(maximum) = maximum {
+                generator = generator.max_value(maximum);
+            }
+            Ok(JsonValue::from(tc.draw_silent(generator)))
         }
         "integer" => {
-            let minimum = schema.get("minimum").and_then(JsonValue::as_f64);
-            let maximum = schema.get("maximum").and_then(JsonValue::as_f64);
-            let min_bound = minimum.map(|value| value.ceil() as i64).unwrap_or(i64::MIN);
-            let max_bound = maximum
-                .map(|value| value.floor() as i64)
-                .unwrap_or(i64::MAX);
-            if max_bound < min_bound {
-                return Err(InvocationError::UnsupportedSchema {
-                    tool: tool.name.to_string(),
-                    reason: "maximum must be >= minimum".to_string(),
-                });
-            }
-            Ok((min_bound..=max_bound).prop_map(JsonValue::from).boxed())
+            let (min_bound, max_bound) = integer_bounds(schema, tool)?;
+            let value = tc.draw_silent(
+                gs::integers::<i64>()
+                    .min_value(min_bound)
+                    .max_value(max_bound),
+            );
+            Ok(JsonValue::from(value))
         }
-        "boolean" => Ok(any::<bool>().prop_map(JsonValue::from).boxed()),
-        "null" => Ok(Just(JsonValue::Null).boxed()),
+        "boolean" => Ok(JsonValue::Bool(tc.draw_silent(gs::booleans()))),
+        "null" => Ok(JsonValue::Null),
         "array" => {
-            let min_items = schema
-                .get("minItems")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0) as usize;
-            let max_items = schema
-                .get("maxItems")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(4) as usize;
-            if max_items < min_items {
-                return Err(InvocationError::UnsupportedSchema {
-                    tool: tool.name.to_string(),
-                    reason: "maxItems must be >= minItems".to_string(),
-                });
+            let (min_items, max_items, item_schema) = array_bounds_and_items(schema, tool)?;
+            let mut collection = Collection::new(tc, min_items, Some(max_items));
+            let mut items = Vec::new();
+            while collection.more() {
+                items.push(draw_schema_value(tc, item_schema, tool)?);
             }
-            let item_schema = schema
-                .get("items")
-                .and_then(JsonValue::as_object)
-                .ok_or_else(|| InvocationError::UnsupportedSchema {
-                    tool: tool.name.to_string(),
-                    reason: "array schema must include object-valued items".to_string(),
-                })?;
-            let item_strategy = schema_value_strategy(item_schema, tool)?;
-            Ok(
-                proptest::collection::vec(item_strategy, min_items..=max_items)
-                    .prop_map(JsonValue::from)
-                    .boxed(),
-            )
+            Ok(JsonValue::Array(items))
         }
         "object" => {
-            let properties = schema.get("properties").and_then(JsonValue::as_object);
-            if let Some(properties) = properties {
-                if let Some(JsonValue::Array(required)) = schema.get("required") {
-                    let required_keys = required
-                        .iter()
-                        .filter_map(JsonValue::as_str)
-                        .collect::<Vec<_>>();
-                    if !required_keys
-                        .iter()
-                        .all(|key| properties.contains_key(*key))
-                    {
-                        return Err(InvocationError::UnsupportedSchema {
-                            tool: tool.name.to_string(),
-                            reason: "required must reference known properties".to_string(),
-                        });
-                    }
-                }
-                let mut property_strategies = Vec::with_capacity(properties.len());
-                for (name, schema_value) in properties {
-                    let schema_object = schema_value.as_object().ok_or_else(|| {
-                        InvocationError::UnsupportedSchema {
-                            tool: tool.name.to_string(),
-                            reason: format!("property '{name}' schema must be an object"),
-                        }
-                    })?;
-                    let strategy = schema_value_strategy(schema_object, tool)?;
-                    property_strategies.push((name.clone(), strategy));
-                }
-
-                let mut strategy: BoxedStrategy<Vec<(String, JsonValue)>> =
-                    Just(Vec::new()).boxed();
-                for (name, value_strategy) in property_strategies {
-                    strategy = strategy
-                        .prop_flat_map(move |entries| {
-                            let name = name.clone();
-                            let value_strategy = value_strategy.clone();
-                            value_strategy.prop_map(move |value| {
-                                let mut next = entries.clone();
-                                next.push((name.clone(), value));
-                                next
-                            })
-                        })
-                        .boxed();
-                }
-
-                Ok(strategy
-                    .prop_map(|entries| {
-                        let mut map = JsonObject::new();
-                        for (name, value) in entries {
-                            map.insert(name, value);
-                        }
-                        JsonValue::Object(map)
-                    })
-                    .boxed())
-            } else {
-                if let Some(JsonValue::Array(required)) = schema.get("required") {
-                    if !required.is_empty() {
-                        return Err(InvocationError::UnsupportedSchema {
-                            tool: tool.name.to_string(),
-                            reason: "required must be empty when no properties exist".to_string(),
-                        });
-                    }
-                }
-                Ok(Just(JsonValue::Object(JsonObject::new())).boxed())
+            let Some(properties) = nested_object_properties(schema, tool)? else {
+                return Ok(JsonValue::Object(JsonObject::new()));
+            };
+            let mut map = JsonObject::new();
+            for (name, schema_value) in properties {
+                let schema_object = property_schema_object(name, schema_value, tool)?;
+                let value = draw_schema_value(tc, schema_object, tool)?;
+                map.insert(name.clone(), value);
             }
+            Ok(JsonValue::Object(map))
         }
         other => Err(InvocationError::UnsupportedSchema {
             tool: tool.name.to_string(),
@@ -1608,6 +1588,19 @@ fn collect_pattern_strings(value: &JsonValue, patterns: &mut HashSet<String>) {
     }
 }
 
+fn hir_has_max_repetition(hir: &Hir) -> bool {
+    match hir.kind() {
+        HirKind::Repetition(rep) => {
+            rep.min == u32::MAX || rep.max == Some(u32::MAX) || hir_has_max_repetition(&rep.sub)
+        }
+        HirKind::Capture(cap) => hir_has_max_repetition(&cap.sub),
+        HirKind::Concat(subs) | HirKind::Alternation(subs) => {
+            subs.iter().any(hir_has_max_repetition)
+        }
+        _ => false,
+    }
+}
+
 fn compile_generation_pattern(
     pattern: &str,
 ) -> Result<CompiledGenerationPattern, PatternGenerationError> {
@@ -1617,10 +1610,16 @@ fn compile_generation_pattern(
         .build()
         .parse(&normalized)
         .map_err(|error| PatternGenerationError::Parse(error.to_string()))?;
-    if let Err(error) = proptest::string::string_regex_parsed(&hir) {
-        return Err(PatternGenerationError::Parse(error.to_string()));
+    if hir_has_max_repetition(&hir) {
+        return Err(PatternGenerationError::Parse(
+            "repetition bound cannot be u32::MAX".to_string(),
+        ));
     }
-    Ok(CompiledGenerationPattern { hir })
+    let ascii_pattern = format!("(?a)(?:{normalized})");
+    Ok(CompiledGenerationPattern {
+        pattern: ascii_pattern.clone(),
+        generator: Arc::new(gs::from_regex(&ascii_pattern)),
+    })
 }
 
 fn nonempty_path(path: &[PathSegment]) -> NonEmpty<PathSegment> {

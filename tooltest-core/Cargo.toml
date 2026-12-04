@@ -19,13 +19,10 @@ log = "0.4"
 schemars = "1.0"
 rmcp = { workspace = true, features = ["client", "schemars", "transport-child-process", "transport-streamable-http-client-reqwest", "transport-streamable-http-server", "transport-streamable-http-server-session"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
-proptest = "1"
-proptest_async = { version = "0.2", default-features = false, features = ["tokio"] }
-proptest-state-machine = "0.6"
+hegeltest = { version = "0.54", features = ["serde_json"] }
 jsonschema = "0.26"
 regex = "1"
 regex-syntax = "0.8"
-rslint_regex = "0.3"
 tokio = { version = "1", features = ["macros", "process", "rt", "rt-multi-thread", "time"] }
 nonempty = "0.10"
 chrono = "0.4"

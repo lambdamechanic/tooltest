@@ -2827,3 +2827,40 @@ fn draw_paths_report_errors_directly() {
         assert!(draw_once(move |tc| draw_schema_value(tc, &schema, &tool_clone)).is_err());
     }
 }
+
+#[test]
+fn compile_generation_pattern_rejects_python_re_incompatible_patterns_eagerly() {
+    for pattern in [r"\p{L}+", "(?u)abc"] {
+        let err = compile_generation_pattern(pattern).expect_err("python-re unsupported pattern");
+        assert!(matches!(err, PatternGenerationError::Parse(_)));
+
+        let tool = tool_with_schema(
+            "echo",
+            json!({
+                "type": "object",
+                "properties": { "text": { "type": "string", "pattern": pattern } },
+                "required": ["text"]
+            }),
+        );
+        let schema = json!({ "type": "string", "pattern": pattern })
+            .as_object()
+            .cloned()
+            .expect("schema");
+        let schema_err = validate_schema_value(&schema, &tool).expect_err("unsupported schema");
+        assert!(matches!(
+            schema_err,
+            InvocationError::UnsupportedSchema { reason, .. }
+                if reason.contains("pattern must be a valid regex")
+        ));
+    }
+}
+
+#[test]
+fn draw_schema_value_normalizes_negative_zero_number_bounds() {
+    let tool = tool_with_schema("echo", json!({ "type": "object" }));
+    let schema: JsonObject =
+        serde_json::from_str(r#"{"type":"number","minimum":0.0,"maximum":-0.0}"#)
+            .expect("schema object");
+    let value = draw_once(move |tc| draw_schema_value(tc, &schema, &tool)).expect("drawn value");
+    assert_eq!(value.as_f64(), Some(0.0));
+}

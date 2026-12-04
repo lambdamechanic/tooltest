@@ -69,7 +69,7 @@ pub(super) fn run_result_from_panic(
     )
 }
 
-pub(super) fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+pub(crate) fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     if let Some(message) = payload.as_ref().downcast_ref::<&str>() {
         (*message).to_string()
     } else if let Some(message) = payload.as_ref().downcast_ref::<String>() {

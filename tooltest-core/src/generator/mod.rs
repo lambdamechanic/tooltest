@@ -7,7 +7,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use hegel::generators::{self as gs, Collection, RegexGenerator};
-use hegel::TestCase;
+use hegel::{Database, HealthCheck, Hegel, Phase, Settings, TestCase, Verbosity};
 use nonempty::NonEmpty;
 use regex::Regex;
 use regex_syntax::hir::{Hir, HirKind};
@@ -1028,8 +1028,15 @@ fn number_bounds(
     schema: &JsonObject,
     tool: &PreparedTool,
 ) -> Result<(Option<f64>, Option<f64>), InvocationError> {
-    let minimum = schema.get("minimum").and_then(JsonValue::as_f64);
-    let maximum = schema.get("maximum").and_then(JsonValue::as_f64);
+    let normalize_zero = |value: f64| if value == 0.0 { 0.0 } else { value };
+    let minimum = schema
+        .get("minimum")
+        .and_then(JsonValue::as_f64)
+        .map(normalize_zero);
+    let maximum = schema
+        .get("maximum")
+        .and_then(JsonValue::as_f64)
+        .map(normalize_zero);
     if let (Some(minimum), Some(maximum)) = (minimum, maximum) {
         if maximum < minimum {
             return Err(InvocationError::UnsupportedSchema {
@@ -1601,6 +1608,26 @@ fn hir_has_max_repetition(hir: &Hir) -> bool {
     }
 }
 
+fn probe_regex_generator(generator: &Arc<RegexGenerator>) -> Result<(), String> {
+    let probe = Arc::clone(generator);
+    let settings = Settings::new()
+        .test_cases(1)
+        .seed(Some(0))
+        .database(Database::Disabled)
+        .print_blob(false)
+        .verbosity(Verbosity::Quiet)
+        .suppress_health_check(HealthCheck::all())
+        .phases([Phase::Generate]);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        Hegel::new(move |tc: TestCase| {
+            let _ = tc.draw_silent(&*probe);
+        })
+        .settings(settings)
+        .run();
+    }))
+    .map_err(crate::runner::panic_message)
+}
+
 fn compile_generation_pattern(
     pattern: &str,
 ) -> Result<CompiledGenerationPattern, PatternGenerationError> {
@@ -1616,9 +1643,11 @@ fn compile_generation_pattern(
         ));
     }
     let ascii_pattern = format!("(?a)(?:{normalized})");
+    let generator = Arc::new(gs::from_regex(&ascii_pattern));
+    probe_regex_generator(&generator).map_err(PatternGenerationError::Parse)?;
     Ok(CompiledGenerationPattern {
-        pattern: ascii_pattern.clone(),
-        generator: Arc::new(gs::from_regex(&ascii_pattern)),
+        pattern: ascii_pattern,
+        generator,
     })
 }
 

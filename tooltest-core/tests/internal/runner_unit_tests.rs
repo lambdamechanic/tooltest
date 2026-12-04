@@ -3980,3 +3980,268 @@ fn trace_entry_with_ignores_non_object_args() {
     let (invocation, _) = entry.as_tool_call().expect("tool call");
     assert!(invocation.arguments.is_none());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn execute_state_machine_sequence_breaks_on_mid_sequence_predicate_exhaustion() {
+    let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
+    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let transport = RunnerTransport::new(tool.clone(), response);
+    let session = connect_runner_transport(transport).await.expect("connect");
+    let tools = prepare_tools(vec![tool]);
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_for_pred = Arc::clone(&calls);
+    let predicate: ToolPredicate = Arc::new(move |_name, _input| {
+        calls_for_pred.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+    });
+
+    let trace = execute_sequence_for_test(
+        &session,
+        &tools,
+        BTreeMap::new(),
+        &AssertionSet::default(),
+        1..=3,
+        Some(&predicate),
+        Some(1),
+        false,
+        false,
+        Vec::new(),
+        0,
+        None,
+    )
+    .await
+    .expect("breaks cleanly at 1 invocation");
+    assert_eq!(trace.len(), 1);
+
+    calls.store(0, std::sync::atomic::Ordering::SeqCst);
+    let failure = execute_sequence_for_test(
+        &session,
+        &tools,
+        BTreeMap::new(),
+        &AssertionSet::default(),
+        2..=3,
+        Some(&predicate),
+        Some(2),
+        false,
+        false,
+        Vec::new(),
+        0,
+        None,
+    )
+    .await
+    .expect_err("shortfall when min_len=2");
+    assert!(!failure.positive_error);
+    assert!(failure
+        .failure
+        .reason
+        .contains("failed to reach minimum sequence length"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_with_session_preserves_positive_failure_across_shortfall_probes() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct ThirdStepErrorLint {
+        definition: LintDefinition,
+        fired_positive: Arc<AtomicBool>,
+        step_in_case: Arc<AtomicUsize>,
+        allow_next_step: Arc<AtomicBool>,
+    }
+
+    impl LintRule for ThirdStepErrorLint {
+        fn definition(&self) -> &LintDefinition {
+            &self.definition
+        }
+
+        fn check_response(&self, _context: &ResponseLintContext<'_>) -> Vec<LintFinding> {
+            if self.fired_positive.load(Ordering::SeqCst) {
+                self.allow_next_step.store(false, Ordering::SeqCst);
+                return Vec::new();
+            }
+            let step = self.step_in_case.fetch_add(1, Ordering::SeqCst);
+            if step == 2 {
+                self.fired_positive.store(true, Ordering::SeqCst);
+                vec![LintFinding::new("positive lint boom")]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    struct ResetPredicateSink {
+        step_in_case: Arc<AtomicUsize>,
+        allow_next_step: Arc<AtomicBool>,
+        shortfall_probes: Arc<AtomicUsize>,
+    }
+
+    impl TraceSink for ResetPredicateSink {
+        fn record(&self, _case_index: u64, _trace: &[TraceEntry]) {
+            self.step_in_case.store(0, Ordering::SeqCst);
+            if !self.allow_next_step.swap(true, Ordering::SeqCst) {
+                self.shortfall_probes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
+    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let transport = RunnerTransport::new(tool, response);
+    let driver = connect_runner_transport(transport).await.expect("connect");
+
+    let fired_positive = Arc::new(AtomicBool::new(false));
+    let step_in_case = Arc::new(AtomicUsize::new(0));
+    let allow_next_step = Arc::new(AtomicBool::new(true));
+    let shortfall_probes = Arc::new(AtomicUsize::new(0));
+    let lint = ThirdStepErrorLint {
+        definition: LintDefinition::new("third_step_error", LintPhase::Response, LintLevel::Error),
+        fired_positive,
+        step_in_case: Arc::clone(&step_in_case),
+        allow_next_step: Arc::clone(&allow_next_step),
+    };
+    let sink = ResetPredicateSink {
+        step_in_case,
+        allow_next_step: Arc::clone(&allow_next_step),
+        shortfall_probes: Arc::clone(&shortfall_probes),
+    };
+
+    let predicate: ToolPredicate =
+        Arc::new(move |_name, _input| allow_next_step.load(Ordering::SeqCst));
+
+    let config = RunConfig::new()
+        .with_predicate(predicate)
+        .with_state_machine(StateMachineConfig::default().with_lenient_sourcing(true))
+        .with_lints(LintSuite::new(vec![Arc::new(lint)]))
+        .with_trace_sink(Arc::new(sink));
+    let result = run_with_session(
+        &driver,
+        &config,
+        RunnerOptions::new(32, 2..=4).expect("runner options"),
+    )
+    .await;
+
+    assert_failure_reason_contains(&result, "positive lint boom");
+    assert!(result.minimized.is_some());
+    assert!(shortfall_probes.load(Ordering::SeqCst) > 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_with_session_stops_when_caller_future_is_dropped() {
+    use rmcp::model::{
+        InitializeResult, JsonRpcMessage, JsonRpcResponse, JsonRpcVersion2_0, ListToolsResult,
+        ServerInfo, ServerJsonRpcMessage, ServerResult,
+    };
+    use rmcp::RoleClient;
+    use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
+
+    struct BlockingCallTransport {
+        tool: rmcp::model::Tool,
+        call_started: Arc<Notify>,
+        release_call: Arc<Notify>,
+        responses: Arc<AsyncMutex<mpsc::UnboundedReceiver<ServerJsonRpcMessage>>>,
+        response_tx: mpsc::UnboundedSender<ServerJsonRpcMessage>,
+    }
+
+    impl Transport<RoleClient> for BlockingCallTransport {
+        type Error = std::convert::Infallible;
+
+        fn send(
+            &mut self,
+            item: ClientJsonRpcMessage,
+        ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
+            let response_tx = self.response_tx.clone();
+            let tool = self.tool.clone();
+            let call_started = Arc::clone(&self.call_started);
+            let release_call = Arc::clone(&self.release_call);
+            async move {
+                if let JsonRpcMessage::Request(request) = item {
+                    let result = match request.request {
+                        ClientRequest::InitializeRequest(_) => {
+                            Some(ServerResult::InitializeResult(InitializeResult {
+                                protocol_version: ServerInfo::default().protocol_version,
+                                capabilities: ServerInfo::default().capabilities,
+                                server_info: ServerInfo::default().server_info,
+                                instructions: None,
+                            }))
+                        }
+                        ClientRequest::ListToolsRequest(_) => {
+                            Some(ServerResult::ListToolsResult(ListToolsResult {
+                                tools: vec![tool],
+                                next_cursor: None,
+                                meta: None,
+                            }))
+                        }
+                        ClientRequest::CallToolRequest(_) => {
+                            call_started.notify_one();
+                            release_call.notified().await;
+                            Some(ServerResult::CallToolResult(CallToolResult::success(vec![
+                                Content::text("ok"),
+                            ])))
+                        }
+                        _ => None,
+                    };
+                    if let Some(result) = result {
+                        let _ = response_tx.send(ServerJsonRpcMessage::Response(JsonRpcResponse {
+                            jsonrpc: JsonRpcVersion2_0,
+                            id: request.id,
+                            result,
+                        }));
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        fn receive(&mut self) -> impl std::future::Future<Output = Option<ServerJsonRpcMessage>> {
+            let responses = Arc::clone(&self.responses);
+            async move { responses.lock().await.recv().await }
+        }
+
+        async fn close(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    let tool = tool_with_schemas(
+        "echo",
+        json!({
+            "type": "object",
+            "properties": { "flag": { "type": "boolean" } },
+            "required": ["flag"]
+        }),
+        None,
+    );
+    let call_started = Arc::new(Notify::new());
+    let release_call = Arc::new(Notify::new());
+    let (response_tx, response_rx) = mpsc::unbounded_channel();
+    let transport = BlockingCallTransport {
+        tool,
+        call_started: Arc::clone(&call_started),
+        release_call: Arc::clone(&release_call),
+        responses: Arc::new(AsyncMutex::new(response_rx)),
+        response_tx,
+    };
+    let driver = SessionDriver::connect_with_transport::<
+        BlockingCallTransport,
+        std::convert::Infallible,
+        rmcp::transport::TransportAdapterIdentity,
+    >(transport)
+    .await
+    .expect("connect");
+
+    let config = RunConfig::new()
+        .with_state_machine(StateMachineConfig::default().with_lenient_sourcing(true));
+    let options = RunnerOptions::new(4, 1..=1).expect("runner options");
+
+    {
+        let mut run_fut = Box::pin(run_with_session(&driver, &config, options));
+        tokio::select! {
+            _ = &mut run_fut => panic!("run_with_session should still be waiting on call_tool"),
+            _ = call_started.notified() => {}
+        }
+        // Dropping `run_fut` here trips `CancelOnDrop`.
+    }
+
+    // Release the in-flight call so subsequent Hegel cases observe `cancelled == true` and return.
+    release_call.notify_waiters();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+}

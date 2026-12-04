@@ -4,7 +4,7 @@ use std::ops::RangeInclusive;
 use hegel::generators::Collection;
 use hegel::TestCase;
 
-use crate::generator::{draw_invocation_plan_from_corpus, PreparedTool};
+use crate::generator::{draw_invocation_plan_from_corpus, InvocationError, PreparedTool};
 use crate::session::SessionClient;
 use crate::{AssertionSet, RunFailure, ToolPredicate, TraceEntry};
 
@@ -70,6 +70,10 @@ pub(super) async fn execute_state_machine_sequence(
                 plan
             }
             Ok(None) => {
+                tc.stop_span(true);
+                break;
+            }
+            Err(InvocationError::NoEligibleTools) if invocation_count > 0 => {
                 tc.stop_span(true);
                 break;
             }

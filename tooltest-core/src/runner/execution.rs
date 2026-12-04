@@ -1,6 +1,8 @@
 use std::cell::RefCell;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use hegel::{
     Database, HealthCheck, Hegel, NondeterminismStrictness, Phase, Settings, TestCase, Verbosity,
@@ -22,6 +24,14 @@ use super::result::{
 use super::state_machine::{execute_state_machine_sequence, StateMachineExecution};
 
 struct CaseFailureSignal;
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 
 struct BlockingOutput {
     run_result: std::thread::Result<()>,
@@ -159,6 +169,10 @@ pub async fn run_with_session(
     let warnings_for_blocking = initial_warnings.clone();
     let response_lints = lint_phases.response.clone();
 
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
+    let cancelled_in_blocking = Arc::clone(&cancelled);
+
     let blocking_result = tokio::task::spawn_blocking(move || {
         let warnings = Rc::new(RefCell::new(warnings_for_blocking));
         let aggregate_tracker = Rc::new(RefCell::new(CoverageTracker::new(
@@ -187,6 +201,9 @@ pub async fn run_with_session(
             let tools = tools.clone();
 
             Hegel::new(move |tc: TestCase| {
+                if cancelled_in_blocking.load(Ordering::Relaxed) {
+                    return;
+                }
                 let execution = handle.block_on(async {
                     if let Err(failure) = run_pre_run_hook(&config).await {
                         return Err(Box::new(FailureContext {
@@ -263,17 +280,13 @@ pub async fn run_with_session(
                         last_trace.replace(full_trace);
                     }
                     Err(mut failure) => {
-                        let positive_error = failure.positive_error;
                         let mut full_trace = prelude_trace.clone();
                         full_trace.extend(failure.trace);
                         failure.trace = full_trace;
-                        record_captured_failure(&captured_failure, failure);
-                        // Separate panic sites keep Hegel's origin-keyed shrinker from
-                        // conflating genuine failures with min-length shortfalls.
-                        if positive_error {
+                        if record_captured_failure(&captured_failure, failure) {
                             std::panic::panic_any(CaseFailureSignal);
                         }
-                        std::panic::panic_any(CaseFailureSignal);
+                        tc.assume(false);
                     }
                 }
             })
@@ -292,6 +305,7 @@ pub async fn run_with_session(
         output
     })
     .await;
+    drop(cancel_guard);
 
     let (outcome, last_trace, last_coverage, last_corpus, warnings) =
         flatten_blocking_result(blocking_result, &prelude_trace, &initial_warnings);
@@ -336,8 +350,11 @@ fn failure_rank(failure: &FailureContext) -> (bool, usize, usize, String) {
 fn record_captured_failure(
     captured: &RefCell<Option<Box<FailureContext>>>,
     candidate: Box<FailureContext>,
-) {
+) -> bool {
     let mut guard = captured.borrow_mut();
+    if !candidate.positive_error && guard.as_ref().is_some_and(|current| current.positive_error) {
+        return false;
+    }
     let should_replace = match guard.as_ref() {
         None => true,
         Some(current) => failure_rank(&candidate) <= failure_rank(current),
@@ -345,6 +362,7 @@ fn record_captured_failure(
     if should_replace {
         *guard = Some(candidate);
     }
+    true
 }
 
 fn classify_run_outcome(
@@ -562,26 +580,42 @@ mod tests {
         let mut equal_lex = sample_failure("lex", Some(json!({ "text": "a" })));
         equal_lex.positive_error = true;
 
-        record_captured_failure(&captured, Box::new(initial));
-        record_captured_failure(&captured, Box::new(larger));
+        assert!(record_captured_failure(&captured, Box::new(initial)));
+        assert!(record_captured_failure(&captured, Box::new(larger)));
         assert_eq!(
             captured.borrow().as_ref().expect("captured").failure.reason,
             "big"
         );
 
-        record_captured_failure(&captured, Box::new(min_len_shortfall));
+        assert!(!record_captured_failure(
+            &captured,
+            Box::new(min_len_shortfall)
+        ));
         assert_eq!(
             captured.borrow().as_ref().expect("captured").failure.reason,
             "big"
         );
 
-        record_captured_failure(&captured, Box::new(smaller));
+        let shortfall_only = RefCell::new(None);
+        let shortfall_candidate = FailureContext {
+            failure: RunFailure::new("shortfall".to_string()),
+            trace: Vec::new(),
+            coverage: None,
+            corpus: None,
+            positive_error: false,
+        };
+        assert!(record_captured_failure(
+            &shortfall_only,
+            Box::new(shortfall_candidate)
+        ));
+
+        assert!(record_captured_failure(&captured, Box::new(smaller)));
         assert_eq!(
             captured.borrow().as_ref().expect("captured").failure.reason,
             "small"
         );
 
-        record_captured_failure(&captured, Box::new(equal_lex));
+        assert!(record_captured_failure(&captured, Box::new(equal_lex)));
         assert_eq!(
             captured.borrow().as_ref().expect("captured").failure.reason,
             "lex"

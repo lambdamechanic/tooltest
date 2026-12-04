@@ -18,4 +18,5 @@ mod transport;
 mod tests;
 
 pub use execution::{run_with_session, RunnerOptions};
+pub(crate) use result::panic_message;
 pub use transport::{run_http, run_stdio};

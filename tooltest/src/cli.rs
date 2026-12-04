@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(name = "tooltest", version, about = "CLI wrapper for tooltest-core")]
 pub struct Cli {
-    /// Number of proptest cases to execute.
+    /// Number of property-based test cases to execute.
     #[arg(long, default_value_t = 32)]
     pub cases: u32,
     /// Minimum sequence length per generated run.

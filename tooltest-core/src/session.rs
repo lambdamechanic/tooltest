@@ -63,6 +63,25 @@ impl From<std::io::Error> for SessionError {
     }
 }
 
+/// Cloneable client handle for issuing MCP tool calls without owning [`SessionDriver`].
+#[derive(Clone)]
+pub(crate) struct SessionClient {
+    peer: rmcp::service::Peer<RoleClient>,
+}
+
+impl SessionClient {
+    /// Sends a tool invocation via rmcp and returns the response.
+    pub(crate) async fn call_tool(
+        &self,
+        invocation: ToolInvocation,
+    ) -> Result<rmcp::model::CallToolResult, SessionError> {
+        log_io("call_tool request", &invocation);
+        let response = self.peer.call_tool(invocation).await?;
+        log_io("call_tool response", &response);
+        Ok(response)
+    }
+}
+
 /// Session driver that uses rmcp client/session APIs.
 pub struct SessionDriver {
     service: RunningService<RoleClient, ()>,
@@ -73,6 +92,13 @@ pub struct SessionDriver {
 mod tests;
 
 impl SessionDriver {
+    /// Returns a cloneable client handle for calling tools on this session.
+    pub(crate) fn client(&self) -> SessionClient {
+        SessionClient {
+            peer: self.service.peer().clone(),
+        }
+    }
+
     /// Connects to an MCP server over stdio using rmcp child-process transport.
     pub async fn connect_stdio(config: &StdioConfig) -> Result<Self, SessionError> {
         use rmcp::transport::TokioChildProcess;
@@ -108,10 +134,7 @@ impl SessionDriver {
         &self,
         invocation: ToolInvocation,
     ) -> Result<rmcp::model::CallToolResult, SessionError> {
-        log_io("call_tool request", &invocation);
-        let response = self.service.peer().call_tool(invocation).await?;
-        log_io("call_tool response", &response);
-        Ok(response)
+        self.client().call_tool(invocation).await
     }
 
     /// Lists all tools available from the MCP session.

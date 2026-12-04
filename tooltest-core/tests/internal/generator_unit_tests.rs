@@ -1,9 +1,9 @@
 use super::*;
-use regex_syntax::hir::Look;
+use regex_syntax::hir::{Class, ClassUnicode, Hir, Repetition};
+use regex_syntax::ParserBuilder;
 use rmcp::model::Tool;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::sync::Arc;
 
 fn tool_with_schema(name: &str, schema: JsonValue) -> PreparedTool {
@@ -19,60 +19,81 @@ fn tool_with_schema(name: &str, schema: JsonValue) -> PreparedTool {
     })
 }
 
-fn sample<T: fmt::Debug>(strategy: BoxedStrategy<T>) -> T {
-    let mut runner = proptest::test_runner::TestRunner::deterministic();
-    strategy
-        .new_tree(&mut runner)
-        .expect("value tree")
-        .current()
+fn draw_with_seed<T: Send + 'static>(
+    seed: u64,
+    f: impl Fn(&TestCase) -> T + Send + Sync + 'static,
+) -> T {
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let out = Arc::clone(&slot);
+    let settings = hegel::Settings::new()
+        .test_cases(1)
+        .seed(Some(seed))
+        .database(hegel::Database::Disabled)
+        .print_blob(false)
+        .verbosity(hegel::Verbosity::Quiet)
+        .suppress_health_check(hegel::HealthCheck::all())
+        .phases([hegel::Phase::Generate]);
+    hegel::Hegel::new(move |tc: TestCase| {
+        *out.lock().expect("draw lock") = Some(f(&tc));
+    })
+    .settings(settings)
+    .run();
+    let drawn = slot.lock().expect("draw lock").take().expect("drawn value");
+    drawn
+}
+
+fn draw_once<T: Send + 'static>(f: impl Fn(&TestCase) -> T + Send + Sync + 'static) -> T {
+    draw_with_seed(0, f)
 }
 
 #[test]
-fn invocation_from_strategy_returns_none_for_rejected_values() {
-    let invocation = ToolInvocation {
-        name: "echo".to_string().into(),
-        arguments: None,
-    };
-    let strategy = Just(invocation)
-        .prop_filter("always reject", |_| false)
-        .boxed();
-    let mut runner = proptest::test_runner::TestRunner::deterministic();
-    assert!(invocation_from_strategy(&strategy, &mut runner).is_none());
-}
-
-#[test]
-fn invocation_from_strategy_returns_some_for_accepted_values() {
-    let invocation = ToolInvocation {
-        name: "echo".to_string().into(),
-        arguments: None,
-    };
-    let strategy = Just(invocation.clone()).boxed();
-    let mut runner = proptest::test_runner::TestRunner::deterministic();
-    assert_eq!(
-        invocation_from_strategy(&strategy, &mut runner).expect("invocation"),
-        invocation
-    );
-}
-
-#[test]
-fn invocation_plan_from_strategy_returns_none_for_rejected_values() {
-    let invocation = ToolInvocation {
-        name: "echo".to_string().into(),
-        arguments: None,
-    };
-    let strategy = Just((0usize, invocation))
-        .prop_filter("always reject", |_| false)
-        .boxed();
-    let mut runner = proptest::test_runner::TestRunner::deterministic();
-    assert!(invocation_plan_from_strategy(&strategy, &mut runner).is_none());
-}
-
-#[test]
-fn invocation_plan_from_corpus_seeded_returns_none_without_tools() {
+fn draw_invocation_plan_from_corpus_returns_none_without_tools() {
     let corpus = ValueCorpus::default();
-    let invocation =
-        invocation_plan_from_corpus_seeded(&[], None, &corpus, false, 0).expect("invocation");
-    assert!(invocation.is_none());
+    let plan = draw_once(move |tc| draw_invocation_plan_from_corpus(tc, &[], None, &corpus, false))
+        .expect("plan result");
+    assert!(plan.is_none());
+}
+
+#[test]
+fn draw_invocation_from_corpus_returns_some_for_accepted_values() {
+    let tool = tool_with_schema(
+        "echo",
+        json!({
+            "type": "object",
+            "properties": {}
+        }),
+    );
+    let corpus = ValueCorpus::default();
+    let invocation = draw_once(move |tc| {
+        draw_invocation_from_corpus(tc, std::slice::from_ref(&tool), None, &corpus, false)
+    })
+    .expect("invocation result")
+    .expect("invocation");
+    assert_eq!(invocation.name.as_ref(), "echo");
+}
+
+#[test]
+fn draw_invocation_plan_from_corpus_returns_no_eligible_when_predicate_rejects_all() {
+    let tool = tool_with_schema(
+        "echo",
+        json!({
+            "type": "object",
+            "properties": {}
+        }),
+    );
+    let predicate: ToolPredicate = Arc::new(|_name, _input| false);
+    let corpus = ValueCorpus::default();
+    let error = draw_once(move |tc| {
+        draw_invocation_plan_from_corpus(
+            tc,
+            std::slice::from_ref(&tool),
+            Some(&predicate),
+            &corpus,
+            false,
+        )
+    })
+    .expect_err("no eligible tools");
+    assert!(matches!(error, InvocationError::NoEligibleTools));
 }
 
 fn outcome_is_missing_required(outcome: &PropertyOutcome) -> bool {
@@ -216,7 +237,7 @@ fn validate_state_machine_tools_rejects_required_without_properties() {
 }
 
 #[test]
-fn state_machine_sequence_strategy_rejects_invalid_tools() {
+fn validate_state_machine_tools_rejects_invalid_tools() {
     let tool = tool_with_schema(
         "bad",
         json!({
@@ -224,47 +245,43 @@ fn state_machine_sequence_strategy_rejects_invalid_tools() {
             "properties": { "value": "nope" }
         }),
     );
-    let config = StateMachineConfig::default();
-    let result = state_machine_sequence_strategy(&[tool], None, &config, 1..=1);
+    let result = validate_state_machine_tools(&[tool]);
     assert!(result.is_err());
 }
 
 #[test]
-fn state_machine_sequence_strategy_rejects_predicate_filtered_tools() {
-    let tool = tool_with_schema(
-        "echo",
-        json!({
-            "type": "object",
-            "properties": { "text": { "type": "string" } }
-        }),
-    );
+fn draw_invocation_plan_from_corpus_returns_none_for_empty_tools_with_predicate() {
+    let corpus = ValueCorpus::default();
     let predicate: ToolPredicate = Arc::new(|_name, _input| false);
-    let config = StateMachineConfig {
-        seed_strings: vec!["alpha".to_string()],
-        ..Default::default()
-    };
-    let result = state_machine_sequence_strategy(&[tool], Some(&predicate), &config, 1..=1);
-    assert!(matches!(result, Err(InvocationError::NoEligibleTools)));
+    let result = draw_once(move |tc| {
+        draw_invocation_plan_from_corpus(tc, &[], Some(&predicate), &corpus, false)
+    })
+    .expect("plan result");
+    assert!(result.is_none());
 }
 
 #[test]
-fn invocation_from_corpus_handles_missing_properties() {
+fn callable_branches_handles_missing_properties() {
     let tool = tool_with_schema("alpha", json!({ "type": "object", "properties": "nope" }));
     let corpus = ValueCorpus::default();
-    assert!(invocation_from_corpus(&tool, None, &corpus, false).is_none());
+    assert!(callable_branches_for_tool(&tool, &corpus, false).is_none());
 
     let tool = tool_with_schema("beta", json!({ "type": "object", "required": ["missing"] }));
-    assert!(invocation_from_corpus(&tool, None, &corpus, false).is_none());
+    assert!(callable_branches_for_tool(&tool, &corpus, false).is_none());
 
     let tool = tool_with_schema("gamma", json!({ "type": "object" }));
-    let strategy = invocation_from_corpus(&tool, None, &corpus, false).expect("strategy");
-    let invocation = sample(strategy);
+    assert!(callable_branches_for_tool(&tool, &corpus, false).is_some());
+    let invocation = draw_once(move |tc| {
+        draw_invocation_from_corpus(tc, std::slice::from_ref(&tool), None, &corpus, false)
+    })
+    .expect("invocation result")
+    .expect("invocation");
     assert_eq!(invocation.name.as_ref(), "gamma");
     assert_eq!(invocation.arguments, Some(JsonObject::new()));
 }
 
 #[test]
-fn invocation_from_corpus_rejects_required_without_properties() {
+fn callable_branches_rejects_required_without_properties() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -273,11 +290,11 @@ fn invocation_from_corpus_rejects_required_without_properties() {
         }),
     );
     let corpus = ValueCorpus::default();
-    assert!(invocation_from_corpus(&tool, None, &corpus, false).is_none());
+    assert!(callable_branches_for_tool(&tool, &corpus, false).is_none());
 }
 
 #[test]
-fn invocation_from_corpus_accepts_predicate() {
+fn draw_invocation_from_corpus_accepts_predicate() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -289,9 +306,17 @@ fn invocation_from_corpus_accepts_predicate() {
     let predicate: ToolPredicate = Arc::new(|_name, _input| true);
     let mut corpus = ValueCorpus::default();
     corpus.seed_strings(["alpha".to_string()]);
-    let strategy =
-        invocation_from_corpus(&tool, Some(&predicate), &corpus, false).expect("strategy");
-    let invocation = sample(strategy);
+    let invocation = draw_once(move |tc| {
+        draw_invocation_from_corpus(
+            tc,
+            std::slice::from_ref(&tool),
+            Some(&predicate),
+            &corpus,
+            false,
+        )
+    })
+    .expect("invocation result")
+    .expect("invocation");
     let args = invocation.arguments.expect("arguments");
     assert_eq!(args.get("text"), Some(&json!("alpha")));
 }
@@ -331,13 +356,11 @@ fn generator_should_hit_valid_paths_with_enough_seeds_but_can_miss() {
     let mut pdf_hits = 0usize;
     let mut xlsx_hits = 0usize;
     for seed in 0..128 {
-        let invocation = invocation_from_corpus_seeded(
-            &[pdf_tool.clone(), xlsx_tool.clone()],
-            None,
-            &corpus,
-            false,
-            seed,
-        )
+        let tools = vec![pdf_tool.clone(), xlsx_tool.clone()];
+        let corpus_clone = corpus.clone();
+        let invocation = draw_with_seed(seed, move |tc| {
+            draw_invocation_from_corpus(tc, &tools, None, &corpus_clone, false)
+        })
         .expect("invocation")
         .expect("tool invocation");
         let args = invocation.arguments.expect("arguments");
@@ -358,7 +381,7 @@ fn generator_should_hit_valid_paths_with_enough_seeds_but_can_miss() {
 }
 
 #[test]
-fn invocation_from_corpus_rejects_non_object_property_schema() {
+fn callable_branches_rejects_non_object_property_schema() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -367,11 +390,11 @@ fn invocation_from_corpus_rejects_non_object_property_schema() {
         }),
     );
     let corpus = ValueCorpus::default();
-    assert!(invocation_from_corpus(&tool, None, &corpus, false).is_none());
+    assert!(callable_branches_for_tool(&tool, &corpus, false).is_none());
 }
 
 #[test]
-fn invocation_from_corpus_omits_optional_missing_values() {
+fn draw_invocation_from_corpus_omits_optional_missing_values() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -380,13 +403,16 @@ fn invocation_from_corpus_omits_optional_missing_values() {
         }),
     );
     let corpus = ValueCorpus::default();
-    let strategy = invocation_from_corpus(&tool, None, &corpus, false).expect("strategy");
-    let invocation = sample(strategy);
+    let invocation = draw_once(move |tc| {
+        draw_invocation_from_corpus(tc, std::slice::from_ref(&tool), None, &corpus, false)
+    })
+    .expect("invocation result")
+    .expect("invocation");
     assert_eq!(invocation.arguments, Some(JsonObject::new()));
 }
 
 #[test]
-fn invocation_from_corpus_falls_back_for_missing_required_values() {
+fn draw_invocation_from_corpus_falls_back_for_missing_required_values() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -396,14 +422,17 @@ fn invocation_from_corpus_falls_back_for_missing_required_values() {
         }),
     );
     let corpus = ValueCorpus::default();
-    let strategy = invocation_from_corpus(&tool, None, &corpus, true).expect("strategy");
-    let invocation = sample(strategy);
+    let invocation = draw_once(move |tc| {
+        draw_invocation_from_corpus(tc, std::slice::from_ref(&tool), None, &corpus, true)
+    })
+    .expect("invocation result")
+    .expect("invocation");
     let args = invocation.arguments.expect("arguments");
     assert!(args.contains_key("text"));
 }
 
 #[test]
-fn invocation_from_corpus_rejects_predicate() {
+fn draw_invocation_from_corpus_rejects_predicate() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -413,10 +442,17 @@ fn invocation_from_corpus_rejects_predicate() {
     );
     let predicate: ToolPredicate = Arc::new(|_name, _input| false);
     let corpus = ValueCorpus::default();
-    let strategy =
-        invocation_from_corpus(&tool, Some(&predicate), &corpus, false).expect("strategy");
-    let mut runner = proptest::test_runner::TestRunner::deterministic();
-    assert!(strategy.new_tree(&mut runner).is_err());
+    let error = draw_once(move |tc| {
+        draw_invocation_from_corpus(
+            tc,
+            std::slice::from_ref(&tool),
+            Some(&predicate),
+            &corpus,
+            false,
+        )
+    })
+    .expect_err("no eligible tools");
+    assert!(matches!(error, InvocationError::NoEligibleTools));
 }
 
 #[test]
@@ -426,7 +462,7 @@ fn schema_error_detail_handles_no_eligible_tools() {
 }
 
 #[test]
-fn schema_value_strategy_rejects_invalid_pattern() {
+fn validate_schema_value_rejects_invalid_pattern() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -438,7 +474,7 @@ fn schema_value_strategy_rejects_invalid_pattern() {
         .as_object()
         .cloned()
         .expect("schema");
-    let error = schema_value_strategy(&schema, &tool).expect_err("invalid pattern");
+    let error = validate_schema_value(&schema, &tool).expect_err("invalid pattern");
     assert!(matches!(
         error,
         InvocationError::UnsupportedSchema { reason, .. }
@@ -456,7 +492,37 @@ fn compile_generation_pattern_rejects_unsupported_repetition() {
 }
 
 #[test]
-fn schema_value_strategy_reports_unexpected_regex_failure() {
+fn hir_has_max_repetition_checks_all_hir_variants_and_debug() {
+    let max_rep = Hir::repetition(Repetition {
+        min: 0,
+        max: Some(u32::MAX),
+        greedy: true,
+        sub: Box::new(Hir::literal(*b"a")),
+    });
+    assert!(hir_has_max_repetition(&max_rep));
+    let nested_alt = Hir::alternation(vec![Hir::literal(*b"b"), max_rep.clone()]);
+    assert!(hir_has_max_repetition(&nested_alt));
+    let nested_capture = Hir::capture(regex_syntax::hir::Capture {
+        index: 1,
+        name: None,
+        sub: Box::new(max_rep.clone()),
+    });
+    assert!(hir_has_max_repetition(&nested_capture));
+    let nested_concat = Hir::concat(vec![Hir::literal(*b"c"), max_rep]);
+    assert!(hir_has_max_repetition(&nested_concat));
+    let class_hir = Hir::class(Class::Unicode(ClassUnicode::empty()));
+    assert!(!hir_has_max_repetition(&class_hir));
+
+    let bounded_hir = ParserBuilder::new().build().parse("a{1,3}").expect("hir");
+    assert!(!hir_has_max_repetition(&bounded_hir));
+
+    let compiled = compile_generation_pattern("[a-z]").expect("compiled");
+    let debug = format!("{compiled:?}");
+    assert!(debug.contains("CompiledGenerationPattern"));
+}
+
+#[test]
+fn validate_schema_value_reports_regex_compilation_and_missing_pattern_errors() {
     let pattern = "a";
     let schema = json!({ "type": "string", "pattern": pattern })
         .as_object()
@@ -466,9 +532,7 @@ fn schema_value_strategy_reports_unexpected_regex_failure() {
     patterns.insert(
         pattern.to_string(),
         CompiledPattern {
-            generation: Ok(CompiledGenerationPattern {
-                hir: Hir::look(Look::Start),
-            }),
+            generation: Err(PatternGenerationError::Parse("synthetic error".to_string())),
             validation: Regex::new(pattern),
         },
     );
@@ -491,10 +555,10 @@ fn schema_value_strategy_reports_unexpected_regex_failure() {
         meta: None,
     };
     let prepared = PreparedTool {
-        tool,
+        tool: tool.clone(),
         patterns: SchemaRegexIndex { patterns },
     };
-    let error = schema_value_strategy(
+    let error = validate_schema_value(
         json!({ "type": "string", "pattern": pattern })
             .as_object()
             .expect("schema"),
@@ -506,10 +570,27 @@ fn schema_value_strategy_reports_unexpected_regex_failure() {
         InvocationError::UnsupportedSchema { reason, .. }
             if reason.contains("pattern must be a valid regex")
     ));
+
+    let uncompiled = PreparedTool {
+        tool,
+        patterns: SchemaRegexIndex::default(),
+    };
+    let missing_error = validate_schema_value(
+        json!({ "type": "string", "pattern": pattern })
+            .as_object()
+            .expect("schema"),
+        &uncompiled,
+    )
+    .expect_err("uncompiled pattern");
+    assert!(matches!(
+        missing_error,
+        InvocationError::UnsupportedSchema { reason, .. }
+            if reason.contains("pattern was not compiled")
+    ));
 }
 
 #[test]
-fn property_strategy_from_corpus_lenient_invalid_string_pattern_reports_missing_required() {
+fn property_source_from_corpus_lenient_invalid_string_pattern_reports_missing_required() {
     let tool = tool_with_schema("echo", json!({ "type": "object" }));
     let corpus = ValueCorpus::default();
     let schema = json!({ "type": "string", "pattern": "(" })
@@ -517,34 +598,34 @@ fn property_strategy_from_corpus_lenient_invalid_string_pattern_reports_missing_
         .cloned()
         .expect("schema");
 
-    let outcome = property_strategy_from_corpus(&schema, true, &corpus, &tool, true);
+    let outcome = property_source_from_corpus(&schema, true, &corpus, &tool, true);
     assert!(outcome_is_missing_required(&outcome));
 }
 
 #[test]
-fn schema_value_strategy_rejects_invalid_ref() {
+fn validate_schema_value_rejects_invalid_ref() {
     let tool = tool_with_schema("echo", json!({ "type": "object" }));
     let schema = json!({ "$ref": "#/missing" })
         .as_object()
         .cloned()
         .expect("schema");
-    let error = schema_value_strategy(&schema, &tool).expect_err("invalid ref");
+    let error = validate_schema_value(&schema, &tool).expect_err("invalid ref");
     assert!(matches!(error, InvocationError::UnsupportedSchema { .. }));
 }
 
 #[test]
-fn schema_value_strategy_rejects_invalid_allof_entry() {
+fn validate_schema_value_rejects_invalid_allof_entry() {
     let tool = tool_with_schema("echo", json!({ "type": "object" }));
     let schema = json!({ "type": "string", "allOf": [true] })
         .as_object()
         .cloned()
         .expect("schema");
-    let error = schema_value_strategy(&schema, &tool).expect_err("invalid allOf");
+    let error = validate_schema_value(&schema, &tool).expect_err("invalid allOf");
     assert!(matches!(error, InvocationError::UnsupportedSchema { .. }));
 }
 
 #[test]
-fn schema_value_strategy_resolves_ref_schema() {
+fn draw_schema_value_resolves_ref_schema() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -556,8 +637,7 @@ fn schema_value_strategy_resolves_ref_schema() {
         .as_object()
         .cloned()
         .expect("schema");
-    let strategy = schema_value_strategy(&schema, &tool).expect("strategy");
-    let value = sample(strategy);
+    let value = draw_once(move |tc| draw_schema_value(tc, &schema, &tool)).expect("value");
     assert_eq!(value, json!("value"));
 }
 
@@ -591,24 +671,24 @@ fn is_escaped_handles_edge_cases() {
 }
 
 #[test]
-fn property_strategy_from_corpus_reports_missing_required() {
+fn property_source_from_corpus_reports_missing_required() {
     let tool = tool_with_schema("echo", json!({ "type": "object" }));
     let schema = json!({ "type": "string" })
         .as_object()
         .cloned()
         .expect("schema");
     let corpus = ValueCorpus::default();
-    let missing = property_strategy_from_corpus(&schema, true, &corpus, &tool, true);
+    let missing = property_source_from_corpus(&schema, true, &corpus, &tool, true);
     assert!(outcome_is_include(&missing));
     assert!(!outcome_is_missing_required(&missing));
 
-    let omitted = property_strategy_from_corpus(&schema, false, &corpus, &tool, false);
+    let omitted = property_source_from_corpus(&schema, false, &corpus, &tool, false);
     assert!(!outcome_is_missing_required(&omitted));
     assert!(outcome_is_omit(&omitted));
 }
 
 #[test]
-fn property_strategy_from_corpus_handles_integer_and_number() {
+fn property_source_from_corpus_handles_integer_and_number() {
     let tool = tool_with_schema("echo", json!({ "type": "object" }));
     let corpus = ValueCorpus::default();
     let integer_schema = json!({ "type": "integer" })
@@ -619,28 +699,26 @@ fn property_strategy_from_corpus_handles_integer_and_number() {
         .as_object()
         .cloned()
         .expect("schema");
-    let integer_required =
-        property_strategy_from_corpus(&integer_schema, true, &corpus, &tool, true);
+    let integer_required = property_source_from_corpus(&integer_schema, true, &corpus, &tool, true);
     assert!(outcome_is_include(&integer_required));
     assert!(!outcome_is_missing_required(&integer_required));
 
     let integer_optional =
-        property_strategy_from_corpus(&integer_schema, false, &corpus, &tool, false);
+        property_source_from_corpus(&integer_schema, false, &corpus, &tool, false);
     assert!(!outcome_is_missing_required(&integer_optional));
     assert!(outcome_is_omit(&integer_optional));
 
-    let number_required = property_strategy_from_corpus(&number_schema, true, &corpus, &tool, true);
+    let number_required = property_source_from_corpus(&number_schema, true, &corpus, &tool, true);
     assert!(outcome_is_include(&number_required));
     assert!(!outcome_is_missing_required(&number_required));
 
-    let number_optional =
-        property_strategy_from_corpus(&number_schema, false, &corpus, &tool, false);
+    let number_optional = property_source_from_corpus(&number_schema, false, &corpus, &tool, false);
     assert!(!outcome_is_missing_required(&number_optional));
     assert!(outcome_is_omit(&number_optional));
 }
 
 #[test]
-fn property_strategy_from_corpus_includes_string_values() {
+fn property_source_from_corpus_includes_string_values() {
     let tool = tool_with_schema("echo", json!({ "type": "object" }));
     let mut corpus = ValueCorpus::default();
     corpus.seed_strings(["alpha".to_string()]);
@@ -648,7 +726,7 @@ fn property_strategy_from_corpus_includes_string_values() {
         .as_object()
         .cloned()
         .expect("schema");
-    let outcome = property_strategy_from_corpus(&string_schema, true, &corpus, &tool, false);
+    let outcome = property_source_from_corpus(&string_schema, true, &corpus, &tool, false);
     assert!(outcome_is_include(&outcome));
     assert!(!outcome_is_omit(&outcome));
 }
@@ -661,7 +739,7 @@ fn seed_strings_accepts_vec_input() {
 }
 
 #[test]
-fn property_strategy_from_corpus_includes_number_values() {
+fn property_source_from_corpus_includes_number_values() {
     let tool = tool_with_schema("echo", json!({ "type": "object" }));
     let mut corpus = ValueCorpus::default();
     corpus.seed_numbers([Number::from(3)]);
@@ -669,33 +747,33 @@ fn property_strategy_from_corpus_includes_number_values() {
         .as_object()
         .cloned()
         .expect("schema");
-    let outcome = property_strategy_from_corpus(&number_schema, true, &corpus, &tool, false);
+    let outcome = property_source_from_corpus(&number_schema, true, &corpus, &tool, false);
     assert!(outcome_is_include(&outcome));
     assert!(!outcome_is_missing_required(&outcome));
 }
 
 #[test]
-fn property_strategy_from_corpus_handles_invalid_schema() {
+fn property_source_from_corpus_handles_invalid_schema() {
     let tool = tool_with_schema("echo", json!({ "type": "object" }));
     let corpus = ValueCorpus::default();
     let schema = json!({ "enum": [] }).as_object().cloned().expect("schema");
-    let outcome = property_strategy_from_corpus(&schema, true, &corpus, &tool, false);
+    let outcome = property_source_from_corpus(&schema, true, &corpus, &tool, false);
     assert!(outcome_is_missing_required(&outcome));
     assert!(!outcome_is_include(&outcome));
 }
 
 #[test]
-fn property_strategy_from_corpus_omits_optional_empty_enum() {
+fn property_source_from_corpus_omits_optional_empty_enum() {
     let tool = tool_with_schema("echo", json!({ "type": "object" }));
     let corpus = ValueCorpus::default();
     let schema = json!({ "enum": [] }).as_object().cloned().expect("schema");
-    let outcome = property_strategy_from_corpus(&schema, false, &corpus, &tool, false);
+    let outcome = property_source_from_corpus(&schema, false, &corpus, &tool, false);
     assert!(outcome_is_omit(&outcome));
     assert!(!outcome_is_include(&outcome));
 }
 
 #[test]
-fn property_strategy_from_corpus_reports_invalid_numeric_bounds() {
+fn property_source_from_corpus_reports_invalid_numeric_bounds() {
     let tool = tool_with_schema("echo", json!({ "type": "object" }));
     let corpus = ValueCorpus::default();
     let integer_schema = json!({ "type": "integer", "minimum": 5, "maximum": 3 })
@@ -706,15 +784,14 @@ fn property_strategy_from_corpus_reports_invalid_numeric_bounds() {
         .as_object()
         .cloned()
         .expect("schema");
-    let integer_outcome =
-        property_strategy_from_corpus(&integer_schema, true, &corpus, &tool, false);
+    let integer_outcome = property_source_from_corpus(&integer_schema, true, &corpus, &tool, false);
     assert!(outcome_is_missing_required(&integer_outcome));
-    let number_outcome = property_strategy_from_corpus(&number_schema, true, &corpus, &tool, false);
+    let number_outcome = property_source_from_corpus(&number_schema, true, &corpus, &tool, false);
     assert!(outcome_is_missing_required(&number_outcome));
 }
 
 #[test]
-fn property_strategy_from_corpus_lenient_invalid_numeric_schema_reports_missing_required() {
+fn property_source_from_corpus_lenient_invalid_numeric_schema_reports_missing_required() {
     let tool = tool_with_schema("echo", json!({ "type": "object" }));
     let corpus = ValueCorpus::default();
     let integer_schema = json!({ "type": "integer", "minimum": 5, "maximum": 3 })
@@ -726,23 +803,22 @@ fn property_strategy_from_corpus_lenient_invalid_numeric_schema_reports_missing_
         .cloned()
         .expect("schema");
 
-    let integer_outcome =
-        property_strategy_from_corpus(&integer_schema, true, &corpus, &tool, true);
+    let integer_outcome = property_source_from_corpus(&integer_schema, true, &corpus, &tool, true);
     assert!(outcome_is_missing_required(&integer_outcome));
 
-    let number_outcome = property_strategy_from_corpus(&number_schema, true, &corpus, &tool, true);
+    let number_outcome = property_source_from_corpus(&number_schema, true, &corpus, &tool, true);
     assert!(outcome_is_missing_required(&number_outcome));
 }
 
 #[test]
-fn property_strategy_from_corpus_handles_schema_value_strategy_results() {
+fn property_source_from_corpus_handles_schema_value_results() {
     let tool = tool_with_schema("echo", json!({ "type": "object" }));
     let corpus = ValueCorpus::default();
     let const_schema = json!({ "const": true })
         .as_object()
         .cloned()
         .expect("schema");
-    let outcome = property_strategy_from_corpus(&const_schema, true, &corpus, &tool, false);
+    let outcome = property_source_from_corpus(&const_schema, true, &corpus, &tool, false);
     assert!(outcome_is_include(&outcome));
     assert!(!outcome_is_missing_required(&outcome));
 
@@ -750,7 +826,7 @@ fn property_strategy_from_corpus_handles_schema_value_strategy_results() {
         .as_object()
         .cloned()
         .expect("schema");
-    let outcome = property_strategy_from_corpus(&bad_schema, true, &corpus, &tool, false);
+    let outcome = property_source_from_corpus(&bad_schema, true, &corpus, &tool, false);
     assert!(outcome_is_missing_required(&outcome));
     assert!(!outcome_is_include(&outcome));
 }
@@ -1092,7 +1168,7 @@ fn uncallable_reason_handles_non_object_schema_value() {
 }
 
 #[test]
-fn invocation_strategy_from_corpus_rejects_union_when_predicate_filters_all() {
+fn draw_invocation_from_corpus_rejects_union_when_predicate_filters_all() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -1104,13 +1180,21 @@ fn invocation_strategy_from_corpus_rejects_union_when_predicate_filters_all() {
     let predicate: ToolPredicate = Arc::new(|_name, _input| false);
     let mut corpus = ValueCorpus::default();
     corpus.seed_strings(["alpha".to_string()]);
-    let error = invocation_strategy_from_corpus(&[tool], Some(&predicate), &corpus, false)
-        .expect_err("error");
+    let error = draw_once(move |tc| {
+        draw_invocation_from_corpus(
+            tc,
+            std::slice::from_ref(&tool),
+            Some(&predicate),
+            &corpus,
+            false,
+        )
+    })
+    .expect_err("no eligible tools");
     assert!(matches!(error, InvocationError::NoEligibleTools));
 }
 
 #[test]
-fn invocation_strategy_from_corpus_skips_unavailable_tools() {
+fn draw_invocation_from_corpus_skips_unavailable_tools() {
     let invalid = tool_with_schema("bad", json!({ "type": "object", "properties": "nope" }));
     let valid = tool_with_schema(
         "echo",
@@ -1121,13 +1205,15 @@ fn invocation_strategy_from_corpus_skips_unavailable_tools() {
     );
     let mut corpus = ValueCorpus::default();
     corpus.seed_strings(["alpha".to_string()]);
-    let strategy =
-        invocation_strategy_from_corpus(&[invalid, valid], None, &corpus, false).expect("strategy");
-    assert!(strategy.is_some());
+    let invocation = draw_once(move |tc| {
+        draw_invocation_from_corpus(tc, &[invalid.clone(), valid.clone()], None, &corpus, false)
+    })
+    .expect("invocation result");
+    assert!(invocation.is_some());
 }
 
 #[test]
-fn invocation_from_corpus_generates_for_required_oneof_branches() {
+fn callable_branches_generates_for_required_oneof_branches() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -1139,11 +1225,11 @@ fn invocation_from_corpus_generates_for_required_oneof_branches() {
         }),
     );
     let corpus = ValueCorpus::default();
-    assert!(invocation_from_corpus(&tool, None, &corpus, true).is_some());
+    assert!(callable_branches_for_tool(&tool, &corpus, true).is_some());
 }
 
 #[test]
-fn invocation_from_corpus_generates_for_required_anyof_branches() {
+fn callable_branches_generates_for_required_anyof_branches() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -1155,11 +1241,11 @@ fn invocation_from_corpus_generates_for_required_anyof_branches() {
         }),
     );
     let corpus = ValueCorpus::default();
-    assert!(invocation_from_corpus(&tool, None, &corpus, true).is_some());
+    assert!(callable_branches_for_tool(&tool, &corpus, true).is_some());
 }
 
 #[test]
-fn invocation_from_corpus_returns_none_for_empty_oneof() {
+fn callable_branches_returns_none_for_empty_oneof() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -1169,11 +1255,11 @@ fn invocation_from_corpus_returns_none_for_empty_oneof() {
         }),
     );
     let corpus = ValueCorpus::default();
-    assert!(invocation_from_corpus(&tool, None, &corpus, false).is_none());
+    assert!(callable_branches_for_tool(&tool, &corpus, false).is_none());
 }
 
 #[test]
-fn invocation_from_corpus_unfiltered_returns_none_for_empty_union_strategies() {
+fn callable_branches_returns_none_for_empty_union_branches() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -1185,11 +1271,11 @@ fn invocation_from_corpus_unfiltered_returns_none_for_empty_union_strategies() {
         }),
     );
     let corpus = ValueCorpus::default();
-    assert!(invocation_from_corpus_unfiltered(&tool, &corpus, false).is_none());
+    assert!(callable_branches_for_tool(&tool, &corpus, false).is_none());
 }
 
 #[test]
-fn invocation_from_corpus_for_schema_returns_none_for_missing_required_property() {
+fn callable_branch_for_schema_returns_none_for_missing_required_property() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -1201,14 +1287,11 @@ fn invocation_from_corpus_for_schema_returns_none_for_missing_required_property(
     let corpus = ValueCorpus::default();
     let schema = tool.input_schema.as_ref();
     let omit_keys = HashSet::new();
-    assert!(
-        invocation_from_corpus_for_schema(&tool, schema, &corpus, false, &omit_keys, false)
-            .is_none()
-    );
+    assert!(callable_branch_for_schema(&tool, schema, &corpus, false, &omit_keys, false).is_none());
 }
 
 #[test]
-fn invocation_from_corpus_resolves_ref_schema() {
+fn draw_invocation_from_corpus_resolves_ref_schema() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -1225,18 +1308,17 @@ fn invocation_from_corpus_resolves_ref_schema() {
     );
     let mut corpus = ValueCorpus::default();
     corpus.seed_strings(["hello".to_string()]);
-    let schema = tool.input_schema.as_ref();
-    let omit_keys = HashSet::new();
-    let strategy =
-        invocation_from_corpus_for_schema(&tool, schema, &corpus, false, &omit_keys, false)
-            .expect("strategy");
-    let invocation = sample(strategy);
+    let invocation = draw_once(move |tc| {
+        draw_invocation_from_corpus(tc, std::slice::from_ref(&tool), None, &corpus, false)
+    })
+    .expect("invocation result")
+    .expect("invocation");
     let args = invocation.arguments.expect("arguments");
     assert_eq!(args.get("text"), Some(&json!("hello")));
 }
 
 #[test]
-fn invocation_from_corpus_returns_none_for_invalid_ref() {
+fn callable_branches_returns_none_for_invalid_ref() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -1245,11 +1327,11 @@ fn invocation_from_corpus_returns_none_for_invalid_ref() {
         }),
     );
     let corpus = ValueCorpus::default();
-    assert!(invocation_from_corpus(&tool, None, &corpus, false).is_none());
+    assert!(callable_branches_for_tool(&tool, &corpus, false).is_none());
 }
 
 #[test]
-fn invocation_from_corpus_resolves_allof_schema() {
+fn draw_invocation_from_corpus_resolves_allof_schema() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -1271,15 +1353,18 @@ fn invocation_from_corpus_resolves_allof_schema() {
     let mut corpus = ValueCorpus::default();
     corpus.seed_strings(["hello".to_string()]);
     corpus.seed_numbers([Number::from(3)]);
-    let strategy = invocation_from_corpus(&tool, None, &corpus, false).expect("strategy");
-    let invocation = sample(strategy);
+    let invocation = draw_once(move |tc| {
+        draw_invocation_from_corpus(tc, std::slice::from_ref(&tool), None, &corpus, false)
+    })
+    .expect("invocation result")
+    .expect("invocation");
     let args = invocation.arguments.expect("arguments");
     assert!(args.contains_key("text"));
     assert!(args.contains_key("count"));
 }
 
 #[test]
-fn invocation_from_corpus_omits_optional_when_key_is_forbidden() {
+fn draw_callable_branch_omits_optional_when_key_is_forbidden() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -1291,17 +1376,23 @@ fn invocation_from_corpus_omits_optional_when_key_is_forbidden() {
     corpus.seed_strings(["hello".to_string()]);
     let mut omit_keys = HashSet::new();
     omit_keys.insert("text".to_string());
-    let schema = tool.input_schema.as_ref();
-    let strategy =
-        invocation_from_corpus_for_schema(&tool, schema, &corpus, false, &omit_keys, false)
-            .expect("strategy");
-    let invocation = sample(strategy);
-    let args = invocation.arguments.expect("arguments");
+    let args = draw_once(move |tc| {
+        let branch = callable_branch_for_schema(
+            &tool,
+            tool.input_schema.as_ref(),
+            &corpus,
+            false,
+            &omit_keys,
+            false,
+        )
+        .expect("branch");
+        draw_from_callable_branch(tc, &branch, &tool).expect("object")
+    });
     assert!(args.is_empty());
 }
 
 #[test]
-fn input_object_strategy_resolves_ref_schema() {
+fn draw_input_object_resolves_ref_schema() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -1316,16 +1407,21 @@ fn input_object_strategy_resolves_ref_schema() {
             "$ref": "#/$defs/payload"
         }),
     );
-    let schema = tool.input_schema.as_ref();
-    let omit_keys = HashSet::new();
-    let strategy =
-        input_object_strategy_for_schema(schema, &tool, false, &omit_keys).expect("strategy");
-    let object = sample(strategy);
+    let object = draw_once(move |tc| {
+        draw_input_object_for_schema(
+            tc,
+            tool.input_schema.as_ref(),
+            &tool,
+            false,
+            &HashSet::new(),
+        )
+    })
+    .expect("object");
     assert!(object.contains_key("text"));
 }
 
 #[test]
-fn input_object_strategy_rejects_invalid_ref() {
+fn draw_input_object_rejects_invalid_ref() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -1333,14 +1429,21 @@ fn input_object_strategy_rejects_invalid_ref() {
             "$ref": "#/missing"
         }),
     );
-    let schema = tool.input_schema.as_ref();
-    let error =
-        input_object_strategy_for_schema(schema, &tool, false, &HashSet::new()).expect_err("error");
+    let error = draw_once(move |tc| {
+        draw_input_object_for_schema(
+            tc,
+            tool.input_schema.as_ref(),
+            &tool,
+            false,
+            &HashSet::new(),
+        )
+    })
+    .expect_err("error");
     assert!(matches!(error, InvocationError::UnsupportedSchema { .. }));
 }
 
 #[test]
-fn input_object_strategy_rejects_empty_oneof() {
+fn draw_input_object_rejects_empty_oneof() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -1348,14 +1451,21 @@ fn input_object_strategy_rejects_empty_oneof() {
             "oneOf": []
         }),
     );
-    let schema = tool.input_schema.as_ref();
-    let error =
-        input_object_strategy_for_schema(schema, &tool, false, &HashSet::new()).expect_err("error");
+    let error = draw_once(move |tc| {
+        draw_input_object_for_schema(
+            tc,
+            tool.input_schema.as_ref(),
+            &tool,
+            false,
+            &HashSet::new(),
+        )
+    })
+    .expect_err("error");
     assert!(matches!(error, InvocationError::UnsupportedSchema { .. }));
 }
 
 #[test]
-fn input_object_strategy_resolves_allof_schema() {
+fn draw_input_object_resolves_allof_schema() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -1374,16 +1484,22 @@ fn input_object_strategy_resolves_allof_schema() {
             ]
         }),
     );
-    let schema = tool.input_schema.as_ref();
-    let strategy =
-        input_object_strategy_for_schema(schema, &tool, false, &HashSet::new()).expect("strategy");
-    let object = sample(strategy);
+    let object = draw_once(move |tc| {
+        draw_input_object_for_schema(
+            tc,
+            tool.input_schema.as_ref(),
+            &tool,
+            false,
+            &HashSet::new(),
+        )
+    })
+    .expect("object");
     assert!(object.contains_key("text"));
     assert!(object.contains_key("count"));
 }
 
 #[test]
-fn input_object_strategy_omits_optional_when_key_is_forbidden() {
+fn draw_input_object_omits_optional_when_key_is_forbidden() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -1393,15 +1509,15 @@ fn input_object_strategy_omits_optional_when_key_is_forbidden() {
     );
     let mut omit_keys = HashSet::new();
     omit_keys.insert("text".to_string());
-    let schema = tool.input_schema.as_ref();
-    let strategy =
-        input_object_strategy_for_schema(schema, &tool, false, &omit_keys).expect("strategy");
-    let object = sample(strategy);
+    let object = draw_once(move |tc| {
+        draw_input_object_for_schema(tc, tool.input_schema.as_ref(), &tool, false, &omit_keys)
+    })
+    .expect("object");
     assert!(object.is_empty());
 }
 
 #[test]
-fn input_object_strategy_accepts_duplicate_oneof_branches() {
+fn draw_input_object_accepts_duplicate_oneof_branches() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -1414,18 +1530,21 @@ fn input_object_strategy_accepts_duplicate_oneof_branches() {
             ]
         }),
     );
-    let schema = tool.input_schema.as_ref();
-    let omit_keys = HashSet::new();
-    let strategy =
-        input_object_strategy_for_schema(schema, &tool, false, &omit_keys).expect("strategy");
-    clear_reject_context();
-    let mut runner = proptest::test_runner::TestRunner::deterministic();
-    assert!(strategy.new_tree(&mut runner).is_ok());
-    assert!(take_reject_context().is_none());
+    let object = draw_once(move |tc| {
+        draw_input_object_for_schema(
+            tc,
+            tool.input_schema.as_ref(),
+            &tool,
+            false,
+            &HashSet::new(),
+        )
+    })
+    .expect("object");
+    assert!(object.contains_key("text"));
 }
 
 #[test]
-fn schema_value_strategy_resolves_allof_schema() {
+fn draw_schema_value_resolves_allof_schema() {
     let tool = tool_with_schema("echo", json!({ "type": "object" }));
     let schema = json!({
         "allOf": [
@@ -1436,14 +1555,13 @@ fn schema_value_strategy_resolves_allof_schema() {
     .as_object()
     .cloned()
     .expect("schema");
-    let strategy = schema_value_strategy(&schema, &tool).expect("strategy");
-    let value = sample(strategy);
+    let value = draw_once(move |tc| draw_schema_value(tc, &schema, &tool)).expect("value");
     let text = value.as_str().expect("string");
     assert!((1..=2).contains(&text.chars().count()));
 }
 
 #[test]
-fn schema_value_strategy_accepts_duplicate_oneof_branches() {
+fn draw_schema_value_accepts_duplicate_oneof_branches() {
     let tool = tool_with_schema("echo", json!({ "type": "object" }));
     let schema = json!({
         "oneOf": [
@@ -1454,35 +1572,32 @@ fn schema_value_strategy_accepts_duplicate_oneof_branches() {
     .as_object()
     .cloned()
     .expect("schema");
-    let strategy = schema_value_strategy(&schema, &tool).expect("strategy");
-    clear_reject_context();
-    let mut runner = proptest::test_runner::TestRunner::deterministic();
-    assert!(strategy.new_tree(&mut runner).is_ok());
-    assert!(take_reject_context().is_none());
+    let value = draw_once(move |tc| draw_schema_value(tc, &schema, &tool)).expect("value");
+    assert_eq!(value, json!("dup"));
 }
 
 #[test]
-fn schema_value_strategy_rejects_invalid_oneof_branch() {
+fn validate_schema_value_rejects_invalid_oneof_branch() {
     let tool = tool_with_schema("echo", json!({ "type": "object" }));
     let schema = json!({ "oneOf": [ { "$ref": "#/missing" } ] })
         .as_object()
         .cloned()
         .expect("schema");
-    assert!(schema_value_strategy(&schema, &tool).is_err());
+    assert!(validate_schema_value(&schema, &tool).is_err());
 }
 
 #[test]
-fn schema_value_strategy_rejects_invalid_anyof_branch() {
+fn validate_schema_value_rejects_invalid_anyof_branch() {
     let tool = tool_with_schema("echo", json!({ "type": "object" }));
     let schema = json!({ "anyOf": [ { "$ref": "#/missing" } ] })
         .as_object()
         .cloned()
         .expect("schema");
-    assert!(schema_value_strategy(&schema, &tool).is_err());
+    assert!(validate_schema_value(&schema, &tool).is_err());
 }
 
 #[test]
-fn schema_value_strategy_supports_anyof_union() {
+fn draw_schema_value_supports_anyof_union() {
     let tool = tool_with_schema("echo", json!({ "type": "object" }));
     let schema = json!({
         "anyOf": [
@@ -1493,8 +1608,7 @@ fn schema_value_strategy_supports_anyof_union() {
     .as_object()
     .cloned()
     .expect("schema");
-    let strategy = schema_value_strategy(&schema, &tool).expect("strategy");
-    let value = sample(strategy);
+    let value = draw_once(move |tc| draw_schema_value(tc, &schema, &tool)).expect("value");
     assert!(value == json!("alpha") || value == json!("beta"));
 }
 
@@ -1919,7 +2033,7 @@ fn schema_object_union_branches_rejects_empty_or_invalid_oneof_anyof() {
 }
 
 #[test]
-fn invocation_from_corpus_handles_oneof_branches() {
+fn draw_invocation_from_corpus_handles_oneof_branches() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -1936,14 +2050,17 @@ fn invocation_from_corpus_handles_oneof_branches() {
     );
     let mut corpus = ValueCorpus::default();
     corpus.seed_strings(["acme".to_string()]);
-    let strategy = invocation_from_corpus(&tool, None, &corpus, false).expect("strategy");
-    let invocation = sample(strategy);
+    let invocation = draw_once(move |tc| {
+        draw_invocation_from_corpus(tc, std::slice::from_ref(&tool), None, &corpus, false)
+    })
+    .expect("invocation result")
+    .expect("invocation");
     let args = invocation.arguments.expect("arguments");
     assert!(args.contains_key("vendor") || args.contains_key("product"));
 }
 
 #[test]
-fn invocation_from_corpus_accepts_duplicate_oneof_branches() {
+fn draw_invocation_from_corpus_accepts_duplicate_oneof_branches() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -1958,16 +2075,19 @@ fn invocation_from_corpus_accepts_duplicate_oneof_branches() {
     );
     let mut corpus = ValueCorpus::default();
     corpus.seed_strings(["alpha".to_string()]);
-    let strategy = invocation_from_corpus(&tool, None, &corpus, false).expect("strategy");
-    clear_reject_context();
-    let mut runner =
-        proptest::test_runner::TestRunner::new(proptest::test_runner::Config::default());
-    assert!(strategy.new_tree(&mut runner).is_ok());
-    assert!(take_reject_context().is_none());
+    let invocation = draw_once(move |tc| {
+        draw_invocation_from_corpus(tc, std::slice::from_ref(&tool), None, &corpus, false)
+    })
+    .expect("invocation result")
+    .expect("invocation");
+    assert_eq!(
+        invocation.arguments.expect("arguments").get("text"),
+        Some(&json!("alpha"))
+    );
 }
 
 #[test]
-fn invocation_from_corpus_ignores_non_string_ref() {
+fn draw_invocation_from_corpus_ignores_non_string_ref() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -1978,14 +2098,17 @@ fn invocation_from_corpus_ignores_non_string_ref() {
     );
     let mut corpus = ValueCorpus::default();
     corpus.seed_strings(["alpha".to_string()]);
-    let strategy = invocation_from_corpus(&tool, None, &corpus, false).expect("strategy");
-    let invocation = sample(strategy);
+    let invocation = draw_once(move |tc| {
+        draw_invocation_from_corpus(tc, std::slice::from_ref(&tool), None, &corpus, false)
+    })
+    .expect("invocation result")
+    .expect("invocation");
     let args = invocation.arguments.expect("arguments");
     assert_eq!(args.get("text"), Some(&json!("alpha")));
 }
 
 #[test]
-fn input_object_strategy_ignores_non_string_ref() {
+fn draw_input_object_ignores_non_string_ref() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -1994,15 +2117,21 @@ fn input_object_strategy_ignores_non_string_ref() {
             "properties": { "text": { "type": "string" } }
         }),
     );
-    let strategy =
-        input_object_strategy_for_schema(tool.input_schema.as_ref(), &tool, false, &HashSet::new())
-            .expect("strategy");
-    let object = sample(strategy);
+    let object = draw_once(move |tc| {
+        draw_input_object_for_schema(
+            tc,
+            tool.input_schema.as_ref(),
+            &tool,
+            false,
+            &HashSet::new(),
+        )
+    })
+    .expect("object");
     assert!(object.contains_key("text"));
 }
 
 #[test]
-fn input_object_strategy_supports_oneof_branches() {
+fn draw_input_object_supports_oneof_branches() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -2017,17 +2146,23 @@ fn input_object_strategy_supports_oneof_branches() {
             ]
         }),
     );
-    let schema = tool.input_schema.as_ref();
-    let strategy =
-        input_object_strategy_for_schema(schema, &tool, false, &HashSet::new()).expect("strategy");
-    let object = sample(strategy);
+    let object = draw_once(move |tc| {
+        draw_input_object_for_schema(
+            tc,
+            tool.input_schema.as_ref(),
+            &tool,
+            false,
+            &HashSet::new(),
+        )
+    })
+    .expect("object");
     let has_vendor = object.contains_key("vendor");
     let has_product = object.contains_key("product");
     assert!(has_vendor || has_product);
 }
 
 #[test]
-fn input_object_strategy_supports_ref_items_with_oneof_required() {
+fn draw_input_object_supports_ref_items_with_oneof_required() {
     let tool = tool_with_schema(
         "get_related_cves",
         json!({
@@ -2065,15 +2200,22 @@ fn input_object_strategy_supports_ref_items_with_oneof_required() {
             }
         }),
     );
-    let schema = tool.input_schema.as_ref();
-    let strategy =
-        input_object_strategy_for_schema(schema, &tool, false, &HashSet::new()).expect("strategy");
-    let object = sample(strategy);
+    let schema = tool.input_schema.as_ref().clone();
+    let object = draw_once(move |tc| {
+        draw_input_object_for_schema(
+            tc,
+            tool.input_schema.as_ref(),
+            &tool,
+            false,
+            &HashSet::new(),
+        )
+    })
+    .expect("object");
     let has_vendor = object.contains_key("vendor");
     let has_product = object.contains_key("product");
     assert!(has_vendor || has_product);
-    let patterns = SchemaRegexIndex::from_schema(schema);
-    let violations = schema_violations(schema, &JsonValue::Object(object.clone()), &patterns);
+    let patterns = SchemaRegexIndex::from_schema(&schema);
+    let violations = schema_violations(&schema, &JsonValue::Object(object.clone()), &patterns);
     assert!(violations.is_empty());
     let items = object
         .get("fields")
@@ -2086,7 +2228,7 @@ fn input_object_strategy_supports_ref_items_with_oneof_required() {
 }
 
 #[test]
-fn input_object_strategy_supports_anyof_branches() {
+fn draw_input_object_supports_anyof_branches() {
     let mut schema = JsonObject::new();
     schema.insert("type".to_string(), JsonValue::String("object".to_string()));
     let mut properties = JsonObject::new();
@@ -2115,17 +2257,23 @@ fn input_object_strategy_supports_anyof_branches() {
     ];
     schema.insert("anyOf".to_string(), JsonValue::Array(any_of));
     let tool = tool_with_schema("echo", JsonValue::Object(schema));
-    let schema = tool.input_schema.as_ref();
-    let strategy =
-        input_object_strategy_for_schema(schema, &tool, false, &HashSet::new()).expect("strategy");
-    let object = sample(strategy);
+    let object = draw_once(move |tc| {
+        draw_input_object_for_schema(
+            tc,
+            tool.input_schema.as_ref(),
+            &tool,
+            false,
+            &HashSet::new(),
+        )
+    })
+    .expect("object");
     let has_vendor = object.contains_key("vendor");
     let has_product = object.contains_key("product");
     assert!(has_vendor || has_product);
 }
 
 #[test]
-fn input_object_strategy_anyof_exercises_union_path() {
+fn draw_input_object_anyof_exercises_union_path() {
     let mut schema = JsonObject::new();
     schema.insert("type".to_string(), JsonValue::String("object".to_string()));
     let mut properties = JsonObject::new();
@@ -2139,15 +2287,21 @@ fn input_object_strategy_anyof_exercises_union_path() {
     let any_of = vec![JsonValue::Object(required_vendor)];
     schema.insert("anyOf".to_string(), JsonValue::Array(any_of));
     let tool = tool_with_schema("echo", JsonValue::Object(schema));
-    let strategy =
-        input_object_strategy_for_schema(tool.input_schema.as_ref(), &tool, false, &HashSet::new())
-            .expect("strategy");
-    let object = sample(strategy);
+    let object = draw_once(move |tc| {
+        draw_input_object_for_schema(
+            tc,
+            tool.input_schema.as_ref(),
+            &tool,
+            false,
+            &HashSet::new(),
+        )
+    })
+    .expect("object");
     assert!(object.contains_key("vendor"));
 }
 
 #[test]
-fn input_object_strategy_rejects_invalid_union_branch() {
+fn draw_input_object_rejects_invalid_union_branch() {
     let mut schema = JsonObject::new();
     schema.insert("type".to_string(), JsonValue::String("object".to_string()));
     let mut properties = JsonObject::new();
@@ -2173,21 +2327,27 @@ fn input_object_strategy_rejects_invalid_union_branch() {
         ]),
     );
     let tool = tool_with_schema("echo", JsonValue::Object(schema));
-    let schema = tool.input_schema.as_ref();
-    let error =
-        input_object_strategy_for_schema(schema, &tool, false, &HashSet::new()).expect_err("error");
+    let error = draw_once(move |tc| {
+        draw_input_object_for_schema(
+            tc,
+            tool.input_schema.as_ref(),
+            &tool,
+            false,
+            &HashSet::new(),
+        )
+    })
+    .expect_err("error");
     assert!(matches!(error, InvocationError::UnsupportedSchema { .. }));
 }
 
 #[test]
-fn schema_value_strategy_ignores_non_array_allof() {
+fn draw_schema_value_ignores_non_array_allof() {
     let tool = tool_with_schema("echo", json!({ "type": "object" }));
     let schema = json!({ "allOf": true, "type": "string" })
         .as_object()
         .cloned()
         .expect("schema");
-    let strategy = schema_value_strategy(&schema, &tool).expect("strategy");
-    let value = sample(strategy);
+    let value = draw_once(move |tc| draw_schema_value(tc, &schema, &tool)).expect("value");
     assert!(value.is_string());
 }
 
@@ -2430,21 +2590,21 @@ fn uncallable_reason_handles_invalid_schema_value() {
 }
 
 #[test]
-fn input_object_strategy_reports_invalid_schemas() {
+fn validate_input_object_reports_invalid_schemas() {
     let tool = tool_with_schema("alpha", json!({ "type": "string" }));
-    assert!(input_object_strategy(&tool).is_err());
+    assert!(validate_input_object_schema(tool.input_schema.as_ref(), &tool).is_err());
     let tool = tool_with_schema("beta", json!({ "type": 5 }));
-    assert!(input_object_strategy(&tool).is_err());
+    assert!(validate_input_object_schema(tool.input_schema.as_ref(), &tool).is_err());
     let tool = tool_with_schema("gamma", json!({}));
-    assert!(input_object_strategy(&tool).is_err());
+    assert!(validate_input_object_schema(tool.input_schema.as_ref(), &tool).is_err());
     let tool = tool_with_schema("delta", json!({ "type": "object", "properties": "nope" }));
-    assert!(input_object_strategy(&tool).is_err());
+    assert!(validate_input_object_schema(tool.input_schema.as_ref(), &tool).is_err());
     let mut epsilon_schema = JsonObject::new();
     epsilon_schema.insert("type".to_string(), JsonValue::String("object".to_string()));
     let epsilon_required = vec![JsonValue::String("missing".to_string())];
     epsilon_schema.insert("required".to_string(), JsonValue::Array(epsilon_required));
     let tool = tool_with_schema("epsilon", JsonValue::Object(epsilon_schema));
-    assert!(input_object_strategy(&tool).is_err());
+    assert!(validate_input_object_schema(tool.input_schema.as_ref(), &tool).is_err());
     let tool = tool_with_schema(
         "zeta",
         json!({
@@ -2452,12 +2612,12 @@ fn input_object_strategy_reports_invalid_schemas() {
             "properties": { "value": "nope" }
         }),
     );
-    assert!(input_object_strategy(&tool).is_err());
+    assert!(validate_input_object_schema(tool.input_schema.as_ref(), &tool).is_err());
 }
 
 #[cfg(not(coverage))]
 #[test]
-fn input_object_strategy_rejects_non_object_properties() {
+fn validate_input_object_rejects_non_object_properties() {
     let tool = tool_with_schema(
         "echo",
         json!({
@@ -2465,43 +2625,242 @@ fn input_object_strategy_rejects_non_object_properties() {
             "properties": "nope"
         }),
     );
-    let error = input_object_strategy(&tool).expect_err("error");
+    let error = validate_input_object_schema(tool.input_schema.as_ref(), &tool).expect_err("error");
     assert!(matches!(error, InvocationError::UnsupportedSchema { .. }));
 }
 
 #[test]
-fn schema_value_strategy_reports_errors() {
+fn validate_schema_value_reports_errors() {
     let tool = tool_with_schema("echo", json!({ "type": "object" }));
     let schema = json!({ "enum": [] }).as_object().cloned().expect("schema");
-    assert!(schema_value_strategy(&schema, &tool).is_err());
+    assert!(validate_schema_value(&schema, &tool).is_err());
 
     let schema = json!({ "maxLength": 1 })
         .as_object()
         .cloned()
         .expect("schema");
-    assert!(schema_value_strategy(&schema, &tool).is_err());
+    assert!(validate_schema_value(&schema, &tool).is_err());
 
     let schema = json!({ "type": "string", "minLength": 2, "maxLength": 1 })
         .as_object()
         .cloned()
         .expect("schema");
-    assert!(schema_value_strategy(&schema, &tool).is_err());
+    assert!(validate_schema_value(&schema, &tool).is_err());
 
     let schema = json!({ "type": "number", "minimum": 2.0, "maximum": 1.0 })
         .as_object()
         .cloned()
         .expect("schema");
-    assert!(schema_value_strategy(&schema, &tool).is_err());
+    assert!(validate_schema_value(&schema, &tool).is_err());
 
     let schema = json!({ "type": "integer", "minimum": 2.0, "maximum": 1.0 })
         .as_object()
         .cloned()
         .expect("schema");
-    assert!(schema_value_strategy(&schema, &tool).is_err());
+    assert!(validate_schema_value(&schema, &tool).is_err());
 
     let schema = json!({ "type": "array", "minItems": 2, "maxItems": 1, "items": {} })
         .as_object()
         .cloned()
         .expect("schema");
-    assert!(schema_value_strategy(&schema, &tool).is_err());
+    assert!(validate_schema_value(&schema, &tool).is_err());
+
+    let schema = json!({ "allOf": [{ "type": "string" }] })
+        .as_object()
+        .cloned()
+        .expect("schema");
+    assert!(validate_schema_value(&schema, &tool).is_ok());
+
+    let ref_tool = tool_with_schema(
+        "ref_tool",
+        json!({
+            "type": "object",
+            "$defs": { "payload": { "type": "object", "properties": {} } },
+            "$ref": "#/$defs/payload"
+        }),
+    );
+    assert!(validate_input_object_schema(ref_tool.input_schema.as_ref(), &ref_tool).is_ok());
+
+    let non_string_ref_tool = tool_with_schema(
+        "non_string_ref",
+        json!({
+            "type": "object",
+            "$ref": 5,
+            "properties": { "text": { "type": "string" } }
+        }),
+    );
+    assert!(validate_input_object_schema(
+        non_string_ref_tool.input_schema.as_ref(),
+        &non_string_ref_tool
+    )
+    .is_ok());
+
+    let non_array_allof = json!({ "allOf": true, "type": "string" })
+        .as_object()
+        .cloned()
+        .expect("schema");
+    assert!(validate_schema_value(&non_array_allof, &tool).is_ok());
+
+    let invalid_ref_tool =
+        tool_with_schema("bad_ref", json!({ "type": "object", "$ref": "#/missing" }));
+    assert!(validate_input_object_schema(
+        invalid_ref_tool.input_schema.as_ref(),
+        &invalid_ref_tool
+    )
+    .is_err());
+
+    let empty_oneof_tool =
+        tool_with_schema("empty_oneof", json!({ "type": "object", "oneOf": [] }));
+    assert!(validate_input_object_schema(
+        empty_oneof_tool.input_schema.as_ref(),
+        &empty_oneof_tool
+    )
+    .is_err());
+
+    let invalid_branch_tool = tool_with_schema(
+        "bad_branch",
+        json!({
+            "type": "object",
+            "oneOf": [{ "type": "string" }]
+        }),
+    );
+    assert!(validate_input_object_schema(
+        invalid_branch_tool.input_schema.as_ref(),
+        &invalid_branch_tool
+    )
+    .is_err());
+}
+
+#[test]
+fn draw_paths_report_errors_directly() {
+    let impossible_pattern_tool = tool_with_schema(
+        "impossible",
+        json!({
+            "type": "object",
+            "properties": {
+                "code": { "type": "string", "pattern": "^a$", "minLength": 5 }
+            },
+            "required": ["code"]
+        }),
+    );
+    let predicate: ToolPredicate = Arc::new(|_name, _input| true);
+    let pred_a = Arc::clone(&predicate);
+    let tool_a = impossible_pattern_tool.clone();
+    let direct_err =
+        draw_once(move |tc| draw_invocation(tc, std::slice::from_ref(&tool_a), Some(&pred_a)))
+            .expect_err("impossible pattern");
+    assert!(matches!(
+        direct_err,
+        InvocationError::UnsupportedSchema { .. }
+    ));
+
+    let bad_tool = tool_with_schema("bad_seq", json!({ "type": "string" }));
+    let seq_err_validate = draw_once(move |tc| {
+        draw_invocation_sequence(tc, std::slice::from_ref(&bad_tool), None, 1..=1)
+    })
+    .expect_err("invalid sequence tool");
+    assert!(matches!(
+        seq_err_validate,
+        InvocationError::UnsupportedSchema { .. }
+    ));
+
+    let tool_seq = impossible_pattern_tool.clone();
+    let seq_err_draw = draw_once(move |tc| {
+        draw_invocation_sequence(tc, std::slice::from_ref(&tool_seq), None, 1..=1)
+    })
+    .expect_err("invalid sequence draw");
+    assert!(matches!(
+        seq_err_draw,
+        InvocationError::UnsupportedSchema { .. }
+    ));
+
+    let wrong_type_tool = tool_with_schema("wrong_type", json!({ "type": "string" }));
+    assert!(draw_once(move |tc| draw_input_object(tc, &wrong_type_tool)).is_err());
+
+    let bad_prop_tool = tool_with_schema(
+        "bad_prop",
+        json!({
+            "type": "object",
+            "properties": { "x": { "type": "bogus" } }
+        }),
+    );
+    assert!(draw_once(move |tc| draw_input_object(tc, &bad_prop_tool)).is_err());
+
+    let corpus = ValueCorpus::default();
+    let pred_b = Arc::clone(&predicate);
+    let tool_b = impossible_pattern_tool;
+    let corpus_err = draw_once(move |tc| {
+        draw_invocation_plan_from_corpus(
+            tc,
+            std::slice::from_ref(&tool_b),
+            Some(&pred_b),
+            &corpus,
+            true,
+        )
+    })
+    .expect_err("impossible pattern in corpus mode");
+    assert!(matches!(
+        corpus_err,
+        InvocationError::UnsupportedSchema { .. }
+    ));
+
+    let tool = tool_with_schema("echo", json!({ "type": "object" }));
+    let invalid_draw_schemas = [
+        json!({ "$ref": "#/missing" }),
+        json!({ "allOf": [] }),
+        json!({ "oneOf": [] }),
+        json!({ "enum": [] }),
+        json!({ "type": "bogus" }),
+        json!({ "type": "string", "minLength": 3, "maxLength": 1 }),
+        json!({ "type": "string", "pattern": "(" }),
+        json!({ "type": "number", "minimum": 3.0, "maximum": 1.0 }),
+        json!({ "type": "integer", "minimum": 3, "maximum": 1 }),
+        json!({ "type": "array", "minItems": 3, "maxItems": 1, "items": { "type": "string" } }),
+        json!({ "type": "array", "minItems": 1, "maxItems": 1, "items": { "type": "bogus" } }),
+        json!({ "type": "object", "required": ["missing"] }),
+        json!({ "type": "object", "properties": { "a": 5 } }),
+        json!({ "type": "object", "properties": { "a": { "type": "bogus" } } }),
+    ];
+    for raw in invalid_draw_schemas {
+        let schema = raw.as_object().cloned().expect("schema object");
+        let tool_clone = tool.clone();
+        assert!(draw_once(move |tc| draw_schema_value(tc, &schema, &tool_clone)).is_err());
+    }
+}
+
+#[test]
+fn compile_generation_pattern_rejects_python_re_incompatible_patterns_eagerly() {
+    for pattern in [r"\p{L}+", "(?u)abc"] {
+        let err = compile_generation_pattern(pattern).expect_err("python-re unsupported pattern");
+        assert!(matches!(err, PatternGenerationError::Parse(_)));
+
+        let tool = tool_with_schema(
+            "echo",
+            json!({
+                "type": "object",
+                "properties": { "text": { "type": "string", "pattern": pattern } },
+                "required": ["text"]
+            }),
+        );
+        let schema = json!({ "type": "string", "pattern": pattern })
+            .as_object()
+            .cloned()
+            .expect("schema");
+        let schema_err = validate_schema_value(&schema, &tool).expect_err("unsupported schema");
+        assert!(matches!(
+            schema_err,
+            InvocationError::UnsupportedSchema { reason, .. }
+                if reason.contains("pattern must be a valid regex")
+        ));
+    }
+}
+
+#[test]
+fn draw_schema_value_normalizes_negative_zero_number_bounds() {
+    let tool = tool_with_schema("echo", json!({ "type": "object" }));
+    let schema: JsonObject =
+        serde_json::from_str(r#"{"type":"number","minimum":0.0,"maximum":-0.0}"#)
+            .expect("schema object");
+    let value = draw_once(move |tc| draw_schema_value(tc, &schema, &tool)).expect("drawn value");
+    assert_eq!(value.as_f64(), Some(0.0));
 }

@@ -1,9 +1,3 @@
-use std::cell::RefCell;
-use std::rc::Rc;
-
-use proptest::test_runner::TestError;
-
-use crate::generator::{take_reject_context, StateMachineSequence};
 use crate::{
     CorpusReport, CoverageReport, MinimizedSequence, RunFailure, RunOutcome, RunResult, RunWarning,
     ToolInvocation, TraceEntry,
@@ -16,6 +10,12 @@ pub(super) struct FailureContext {
     pub(super) coverage: Option<CoverageReport>,
     pub(super) corpus: Option<CorpusReport>,
     pub(super) positive_error: bool,
+}
+
+pub(super) enum RunnerOutcome {
+    Passed,
+    Failed(Box<FailureContext>),
+    Panicked(Box<dyn std::any::Any + Send>),
 }
 
 pub(super) fn failure_result(
@@ -36,7 +36,7 @@ pub(super) fn failure_result(
     }
 }
 
-fn trace_invocations(trace: &[TraceEntry]) -> Vec<ToolInvocation> {
+pub(super) fn trace_invocations(trace: &[TraceEntry]) -> Vec<ToolInvocation> {
     trace
         .iter()
         .filter_map(|entry| {
@@ -47,40 +47,56 @@ fn trace_invocations(trace: &[TraceEntry]) -> Vec<ToolInvocation> {
         .collect()
 }
 
-pub(super) fn finalize_state_machine_result(
-    run_result: Result<(), TestError<StateMachineSequence>>,
-    last_trace: &Rc<RefCell<Vec<TraceEntry>>>,
-    last_failure: &Rc<RefCell<FailureContext>>,
-    last_coverage: &Rc<RefCell<Option<CoverageReport>>>,
-    last_corpus: &Rc<RefCell<Option<CorpusReport>>>,
-    warnings: &[RunWarning],
+pub(super) fn run_result_from_panic(
+    payload: Box<dyn std::any::Any + Send>,
+    trace: Vec<TraceEntry>,
+    warnings: Vec<RunWarning>,
+    coverage: Option<CoverageReport>,
+    corpus: Option<CorpusReport>,
 ) -> RunResult {
-    match run_result {
-        Ok(()) => RunResult {
+    let reason = panic_message(payload);
+    failure_result(
+        RunFailure {
+            reason: format!("run panicked: {reason}"),
+            code: Some("run_panicked".to_string()),
+            details: None,
+        },
+        trace,
+        None,
+        warnings,
+        coverage,
+        corpus,
+    )
+}
+
+pub(crate) fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.as_ref().downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.as_ref().downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+pub(super) fn finalize_state_machine_result(
+    outcome: RunnerOutcome,
+    last_coverage: Option<CoverageReport>,
+    last_corpus: Option<CorpusReport>,
+    last_trace: Vec<TraceEntry>,
+    warnings: Vec<RunWarning>,
+) -> RunResult {
+    match outcome {
+        RunnerOutcome::Passed => RunResult {
             outcome: RunOutcome::Success,
             trace: Vec::new(),
             minimized: None,
-            warnings: warnings.to_vec(),
-            coverage: last_coverage.borrow().clone(),
-            corpus: last_corpus.borrow().clone(),
+            warnings,
+            coverage: last_coverage,
+            corpus: last_corpus,
         },
-        Err(TestError::Abort(reason)) => {
-            let mut message = format!("proptest aborted: {reason}");
-            let context = take_reject_context()
-                .map(|context| format!("; last rejection: {context}"))
-                .unwrap_or_default();
-            message.push_str(&context);
-            failure_result(
-                RunFailure::new(message),
-                last_trace.borrow().clone(),
-                None,
-                warnings.to_vec(),
-                None,
-                last_corpus.borrow().clone(),
-            )
-        }
-        Err(TestError::Fail(_reason, _sequence)) => {
-            let failure = last_failure.borrow().clone();
+        RunnerOutcome::Failed(failure) => {
+            let failure = *failure;
             let trace = failure.trace;
             let invocations = trace_invocations(&trace);
             let minimized = if invocations.is_empty() {
@@ -97,10 +113,13 @@ pub(super) fn finalize_state_machine_result(
                 failure.failure,
                 trace,
                 minimized,
-                warnings.to_vec(),
+                warnings,
                 coverage,
                 failure.corpus,
             )
+        }
+        RunnerOutcome::Panicked(payload) => {
+            run_result_from_panic(payload, last_trace, warnings, last_coverage, last_corpus)
         }
     }
 }

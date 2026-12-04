@@ -182,7 +182,7 @@ async fn run_with_session_executes_pre_run_hook_per_case() {
         .with_pre_run_hook(hook)
         .with_state_machine(StateMachineConfig::default())
         .with_lints(coverage_lint_suite(vec![CoverageRule::percent_called(0.0)]));
-    let options = RunnerOptions::new(2, 1..=1).expect("runner options");
+    let options = RunnerOptions::new(2, 1..=4).expect("runner options");
 
     let result = crate::run_with_session(&driver, &config, options).await;
 

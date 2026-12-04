@@ -99,7 +99,7 @@ impl ValueCorpus {
             }
             JsonValue::Object(map) => {
                 let mut entries: Vec<_> = map.iter().collect();
-                entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+                entries.sort_by_key(|(left, _)| *left);
                 for (key, value) in entries {
                     self.insert_string(key.clone());
                     self.walk_value(value);
@@ -119,7 +119,7 @@ impl ValueCorpus {
             }
             JsonValue::Object(map) => {
                 let mut entries: Vec<_> = map.iter().collect();
-                entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+                entries.sort_by_key(|(left, _)| *left);
                 for (key, value) in entries {
                     self.mine_text(key);
                     self.walk_text(value);

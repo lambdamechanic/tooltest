@@ -22,46 +22,46 @@ pub(super) async fn prepare_run(
     session: &SessionDriver,
     config: &RunConfig,
     list_lints: &[std::sync::Arc<dyn crate::LintRule>],
-) -> Result<PreparedRun, RunResult> {
+) -> Result<PreparedRun, Box<RunResult>> {
     let prelude_trace = vec![TraceEntry::list_tools()];
     let tools = match session.list_tools().await {
         Ok(tools) => tools,
         Err(error) => {
             let reason = format!("failed to list tools: {error}");
-            return Err(failure_result(
+            return Err(Box::new(failure_result(
                 RunFailure::new(reason.clone()),
                 vec![TraceEntry::list_tools_with_failure(reason)],
                 None,
                 Vec::new(),
                 None,
                 None,
-            ));
+            )));
         }
     };
     let raw_tool_count = tools.len();
     let protocol_version = session.server_protocol_version();
     if let Err(failure) = run_pre_run_hook(config).await {
-        return Err(failure_result(
+        return Err(Box::new(failure_result(
             failure,
             prelude_trace.clone(),
             None,
             Vec::new(),
             None,
             None,
-        ));
+        )));
     }
 
     let tools = match validate_tools(tools, &config.schema) {
         Ok(tools) => tools,
         Err(reason) => {
-            return Err(failure_result(
+            return Err(Box::new(failure_result(
                 RunFailure::new(reason),
                 prelude_trace.clone(),
                 None,
                 Vec::new(),
                 None,
                 None,
-            ))
+            )))
         }
     };
     let mut warnings = Vec::new();
@@ -74,14 +74,14 @@ pub(super) async fn prepare_run(
         },
         &mut warnings,
     ) {
-        return Err(failure_result(
+        return Err(Box::new(failure_result(
             failure,
             prelude_trace.clone(),
             None,
             warnings,
             None,
             None,
-        ));
+        )));
     }
 
     let validators = build_output_validators(&tools);
@@ -94,14 +94,14 @@ pub(super) async fn prepare_run(
         } else {
             format!("all {original_count} tools were filtered out by the tool filter")
         };
-        return Err(failure_result(
+        return Err(Box::new(failure_result(
             RunFailure::new(format!("no eligible tools to generate ({reason})")),
             prelude_trace.clone(),
             None,
             warnings.clone(),
             None,
             None,
-        ));
+        )));
     }
 
     let tools = prepare_tools(tools);

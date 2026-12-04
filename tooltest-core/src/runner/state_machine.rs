@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 
-use crate::generator::{
-    invocation_plan_from_corpus_seeded, record_reject_context, PreparedTool, StateMachineSequence,
-};
-use crate::{AssertionSet, RunFailure, SessionDriver, ToolPredicate, TraceEntry};
+use hegel::generators::Collection;
+use hegel::TestCase;
+
+use crate::generator::{draw_invocation_plan_from_corpus, InvocationError, PreparedTool};
+use crate::session::SessionClient;
+use crate::{AssertionSet, RunFailure, ToolPredicate, TraceEntry};
 
 use super::assertions::{
     apply_default_assertions, apply_response_assertions, apply_sequence_assertions,
@@ -13,12 +16,15 @@ use super::coverage::CoverageTracker;
 use super::linting::evaluate_response_phase;
 use super::result::FailureContext;
 
+const STEP_SPAN_LABEL: u64 = 0x7002_0001;
+
 pub(super) struct StateMachineExecution<'a> {
-    pub(super) session: &'a SessionDriver,
+    pub(super) session: &'a SessionClient,
     pub(super) tools: &'a [PreparedTool],
     pub(super) validators: &'a BTreeMap<String, jsonschema::Validator>,
     pub(super) assertions: &'a AssertionSet,
     pub(super) predicate: Option<&'a ToolPredicate>,
+    pub(super) sequence_len: RangeInclusive<usize>,
     pub(super) min_len: Option<usize>,
     pub(super) in_band_error_forbidden: bool,
     pub(super) full_trace: bool,
@@ -29,10 +35,10 @@ pub(super) struct StateMachineExecution<'a> {
 }
 
 pub(super) async fn execute_state_machine_sequence(
-    sequence: &StateMachineSequence,
+    tc: &TestCase,
     execution: &StateMachineExecution<'_>,
     tracker: &mut CoverageTracker<'_>,
-) -> Result<Vec<TraceEntry>, FailureContext> {
+) -> Result<Vec<TraceEntry>, Box<FailureContext>> {
     let mut trace = Vec::new();
     let mut full_trace = Vec::new();
     let mut invocation_count = 0usize;
@@ -41,33 +47,51 @@ pub(super) async fn execute_state_machine_sequence(
             sink.record(execution.case_index, trace);
         }
     };
-    for seed in &sequence.seeds {
-        let (tool_index, invocation) = match invocation_plan_from_corpus_seeded(
+    let mut steps = Collection::new(
+        tc,
+        *execution.sequence_len.start(),
+        Some(*execution.sequence_len.end()),
+    );
+    loop {
+        tc.start_span(STEP_SPAN_LABEL);
+        if !steps.more() {
+            tc.stop_span(false);
+            break;
+        }
+        let (tool_index, invocation) = match draw_invocation_plan_from_corpus(
+            tc,
             execution.tools,
             execution.predicate,
             tracker.corpus(),
             tracker.lenient_sourcing(),
-            *seed,
         ) {
-            Ok(Some(plan)) => plan,
-            Ok(None) | Err(crate::generator::InvocationError::NoEligibleTools) => {
-                record_reject_context("no callable tools".to_string());
+            Ok(Some(plan)) => {
+                tc.stop_span(false);
+                plan
+            }
+            Ok(None) => {
+                tc.stop_span(true);
+                break;
+            }
+            Err(InvocationError::NoEligibleTools) if invocation_count > 0 => {
+                tc.stop_span(true);
                 break;
             }
             Err(error) => {
+                tc.stop_span(true);
                 let failure_trace = if execution.full_trace {
                     full_trace.clone()
                 } else {
                     trace.clone()
                 };
                 record_trace(&failure_trace);
-                return Err(FailureContext {
+                return Err(Box::new(FailureContext {
                     failure: RunFailure::new(error.to_string()),
                     trace: failure_trace,
                     coverage: None,
                     corpus: None,
                     positive_error: true,
-                });
+                }));
             }
         };
 
@@ -83,23 +107,23 @@ pub(super) async fn execute_state_machine_sequence(
                 if execution.full_trace {
                     attach_failure_reason(&mut full_trace, reason.clone());
                     record_trace(&full_trace);
-                    return Err(FailureContext {
+                    return Err(Box::new(FailureContext {
                         failure: RunFailure::new(reason),
                         trace: full_trace.clone(),
                         coverage: None,
                         corpus: None,
                         positive_error: true,
-                    });
+                    }));
                 }
                 attach_failure_reason(&mut trace, reason.clone());
                 record_trace(&trace);
-                return Err(FailureContext {
+                return Err(Box::new(FailureContext {
                     failure: RunFailure::new(reason),
                     trace: trace.clone(),
                     coverage: None,
                     corpus: None,
                     positive_error: true,
-                });
+                }));
             }
         };
 
@@ -127,24 +151,24 @@ pub(super) async fn execute_state_machine_sequence(
                 attach_response(&mut full_trace, response.clone());
                 attach_failure_reason(&mut full_trace, reason.clone());
                 record_trace(&full_trace);
-                return Err(FailureContext {
+                return Err(Box::new(FailureContext {
                     failure: RunFailure::new(reason),
                     trace: full_trace.clone(),
                     coverage: None,
                     corpus: None,
                     positive_error,
-                });
+                }));
             }
             attach_response(&mut trace, response.clone());
             attach_failure_reason(&mut trace, reason.clone());
             record_trace(&trace);
-            return Err(FailureContext {
+            return Err(Box::new(FailureContext {
                 failure: RunFailure::new(reason),
                 trace: trace.clone(),
                 coverage: None,
                 corpus: None,
                 positive_error,
-            });
+            }));
         }
 
         if !execution.response_lints.is_empty() {
@@ -163,24 +187,24 @@ pub(super) async fn execute_state_machine_sequence(
                     attach_response(&mut full_trace, response.clone());
                     attach_failure_reason(&mut full_trace, failure.reason.clone());
                     record_trace(&full_trace);
-                    return Err(FailureContext {
+                    return Err(Box::new(FailureContext {
                         failure,
                         trace: full_trace.clone(),
                         coverage: None,
                         corpus: None,
                         positive_error: true,
-                    });
+                    }));
                 }
                 attach_response(&mut trace, response.clone());
                 attach_failure_reason(&mut trace, failure.reason.clone());
                 record_trace(&trace);
-                return Err(FailureContext {
+                return Err(Box::new(FailureContext {
                     failure,
                     trace: trace.clone(),
                     coverage: None,
                     corpus: None,
                     positive_error: true,
-                });
+                }));
             }
         }
 
@@ -191,24 +215,24 @@ pub(super) async fn execute_state_machine_sequence(
                 attach_response(&mut full_trace, response.clone());
                 attach_failure_reason(&mut full_trace, reason.clone());
                 record_trace(&full_trace);
-                return Err(FailureContext {
+                return Err(Box::new(FailureContext {
                     failure: RunFailure::new(reason),
                     trace: full_trace.clone(),
                     coverage: None,
                     corpus: None,
                     positive_error: true,
-                });
+                }));
             }
             attach_response(&mut trace, response.clone());
             attach_failure_reason(&mut trace, reason.clone());
             record_trace(&trace);
-            return Err(FailureContext {
+            return Err(Box::new(FailureContext {
                 failure: RunFailure::new(reason),
                 trace: trace.clone(),
                 coverage: None,
                 corpus: None,
                 positive_error: true,
-            });
+            }));
         }
     }
 
@@ -220,23 +244,23 @@ pub(super) async fn execute_state_machine_sequence(
             if execution.full_trace {
                 attach_failure_reason(&mut full_trace, reason.clone());
                 record_trace(&full_trace);
-                return Err(FailureContext {
+                return Err(Box::new(FailureContext {
                     failure: RunFailure::new(reason),
                     trace: full_trace.clone(),
                     coverage: None,
                     corpus: None,
                     positive_error: false,
-                });
+                }));
             }
             attach_failure_reason(&mut trace, reason.clone());
             record_trace(&trace);
-            return Err(FailureContext {
+            return Err(Box::new(FailureContext {
                 failure: RunFailure::new(reason),
                 trace: trace.clone(),
                 coverage: None,
                 corpus: None,
                 positive_error: false,
-            });
+            }));
         }
     }
 
@@ -244,24 +268,29 @@ pub(super) async fn execute_state_machine_sequence(
         if execution.full_trace {
             attach_failure_reason(&mut full_trace, reason.clone());
             record_trace(&full_trace);
-            return Err(FailureContext {
+            return Err(Box::new(FailureContext {
                 failure: RunFailure::new(reason),
                 trace: full_trace.clone(),
                 coverage: None,
                 corpus: None,
                 positive_error: true,
-            });
+            }));
         }
         attach_failure_reason(&mut trace, reason.clone());
         record_trace(&trace);
-        return Err(FailureContext {
+        return Err(Box::new(FailureContext {
             failure: RunFailure::new(reason),
             trace: trace.clone(),
             coverage: None,
             corpus: None,
             positive_error: true,
-        });
+        }));
     }
+
+    let corpus = tracker.corpus();
+    let corpus_size = corpus.strings().len() + corpus.numbers().len();
+    tc.target_labelled(corpus_size as f64, "corpus_values");
+    tc.target_labelled(tracker.distinct_called_tools() as f64, "distinct_tools");
 
     let selected = if execution.full_trace {
         full_trace

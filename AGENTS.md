@@ -19,34 +19,10 @@ Keep this managed block so 'openspec update' can refresh the instructions.
 
 # Agent Instructions
 
-This project uses **br** (beads_rust) for issue tracking.
-
-Install `br` (use `--no-gum` to avoid gum auto-install, which can touch system apt keyrings):
-```bash
-curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/beads_rust/main/install.sh?$(date +%s)" | bash -s -- --no-gum --skip-skills
-```
-
-First-time setup (fresh clone/new worktree): if `.beads/beads.db` is missing, run `br sync --import-only --db .beads/beads.db` to hydrate from `.beads/issues.jsonl`.
-
-Beads-sync worktree setup (fresh clone or missing worktree):
-```bash
-git fetch origin beads-sync:beads-sync || git branch beads-sync
-git worktree add --no-checkout .git/beads-worktrees/beads-sync beads-sync
-git -C .git/beads-worktrees/beads-sync sparse-checkout init --cone
-git -C .git/beads-worktrees/beads-sync sparse-checkout set /.beads
-git -C .git/beads-worktrees/beads-sync checkout beads-sync
-```
-
-## Quick Reference
-
-```bash
-br ready                       # Find available work
-br show <id>                   # View issue details
-br update <id> --status in_progress  # Claim work
-br close <id> --reason "..."   # Complete work
-br sync --flush-only           # Export DB -> .beads/issues.jsonl (before commit)
-br sync --import-only          # Import .beads/issues.jsonl -> DB (after pull)
-```
+Track durable work with `br`, never `bd`. See [tracker setup](docs/tracker-setup.md)
+for a new clone, missing DB or sync worktree. Select ready work with `bv -robot-next`
+(never interactive `bv`); translate suggested `bd` commands to `br`. Use `br show`
+before claiming, and flush issue changes separately before Git publication.
 
 ## Core Dependencies
 
@@ -91,74 +67,3 @@ Types and tests must always respect the Galahad principle (see `skills/galahad/S
 - NEVER say "ready to push when you are" - YOU must push
 - If push fails, resolve and retry until it succeeds
 - NEVER use `git commit --no-verify`; pre-commit hooks must run
-
-<!-- bv-agent-instructions-v1 -->
-
----
-
-## Beads Workflow Integration
-
-This project uses [beads_viewer](https://github.com/Dicklesworthstone/beads_viewer) for issue tracking. Issues are stored in `.beads/` and tracked in git.
-
-### Essential Commands
-
-```bash
-# View issues (launches TUI - avoid in automated sessions)
-bv
-
-# Robot triage (default selection mechanism)
-bv -robot-next
-bv -robot-triage
-
-# CLI commands for agents (use these instead)
-br ready                    # Show issues ready to work (no blockers)
-br list --status open        # All open issues
-br show <id>                # Full issue details with dependencies
-br create "..." --type task --priority 2
-br update <id> --status in_progress
-br close <id> --reason "Completed"
-br close <id1> <id2>        # Close multiple issues at once
-br sync --flush-only         # Export issue changes to .beads/issues.jsonl
-```
-
-### Workflow Pattern
-
-1. **Start**: Run `bv -robot-next` (or `bv -robot-triage` for full context), then map the selected `id` to:
-   - `br show <id>`
-   - `br update <id> --status in_progress`
-   - Ignore any embedded `bd` claim/show commands in `bv` output.
-2. **Claim**: Use `br update <id> --status in_progress`
-3. **Work**: Implement the task
-4. **Complete**: Use `br close <id>`
-5. **Sync**: Export issue changes with `br sync --flush-only` before committing/pushing
-
-### Key Concepts
-
-- **Dependencies**: Issues can block other issues. `br ready` shows only unblocked work.
-- **Priority**: P0=critical, P1=high, P2=medium, P3=low, P4=backlog (use numbers, not words)
-- **Types**: task, bug, feature, epic, question, docs
-- **Blocking**: `br dep add <issue> <depends-on>` to add dependencies
-
-### Session Protocol
-
-**Before ending any session, run this checklist:**
-
-```bash
-git status              # Check what changed
-br sync --flush-only    # Export issue changes to .beads/issues.jsonl
-git add .beads/issues.jsonl
-git commit -m "Update issues"  # if issues changed
-git add <files>         # Stage code changes
-git commit -m "..."     # Commit code changes
-git push                # Push to remote
-```
-
-### Best Practices
-
-- Check `br ready` at session start to find available work
-- Update status as you work (in_progress → closed)
-- Create new issues with `br create` when you discover tasks
-- Use descriptive titles and set appropriate priority/type
-- Always `br sync --flush-only` before ending session if issues changed
-
-<!-- end-bv-agent-instructions -->

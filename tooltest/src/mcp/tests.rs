@@ -12,12 +12,12 @@ use super::worker::{
 };
 use axum::Router;
 use futures::SinkExt;
-use rmcp::model::AnnotateAble;
+
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParam, CallToolResult, ClientJsonRpcMessage, ClientRequest,
-    EmptyResult, ErrorCode, GetPromptRequest, GetPromptRequestParam, JsonObject,
+    CallToolRequest, CallToolRequestParams, CallToolResult, ClientJsonRpcMessage, ClientRequest,
+    EmptyResult, ErrorCode, GetPromptRequest, GetPromptRequestParams, JsonObject,
     ListPromptsRequest, ListResourcesRequest, ListToolsRequest, ListToolsResult, NumberOrString,
-    PaginatedRequestParam, ReadResourceRequest, ReadResourceRequestParam, ServerJsonRpcMessage,
+    PaginatedRequestParams, ReadResourceRequest, ReadResourceRequestParams, ServerJsonRpcMessage,
     ServerResult,
 };
 use rmcp::service::{RxJsonRpcMessage, TxJsonRpcMessage};
@@ -153,7 +153,7 @@ fn read_resource_from_response(
 
 fn prompt_text_from_message(message: &rmcp::model::PromptMessage) -> Option<&str> {
     match &message.content {
-        rmcp::model::PromptMessageContent::Text { text } => Some(text.as_str()),
+        rmcp::model::ContentBlock::Text(text) => Some(text.text.as_str()),
         _ => None,
     }
 }
@@ -261,7 +261,7 @@ async fn list_tools_schemas_have_no_nullable() {
 async fn list_prompts_includes_fix_loop() {
     let response = send_request(ClientRequest::ListPromptsRequest(ListPromptsRequest {
         method: Default::default(),
-        params: Some(PaginatedRequestParam { cursor: None }),
+        params: Some(PaginatedRequestParams::default()),
         extensions: Default::default(),
     }))
     .await;
@@ -278,14 +278,9 @@ async fn list_prompts_includes_fix_loop() {
 
 #[tokio::test]
 async fn get_prompt_returns_fix_loop_literal() {
-    let response = send_request(ClientRequest::GetPromptRequest(GetPromptRequest {
-        method: Default::default(),
-        params: GetPromptRequestParam {
-            name: TOOLTEST_FIX_LOOP_PROMPT_NAME.to_string(),
-            arguments: None,
-        },
-        extensions: Default::default(),
-    }))
+    let response = send_request(ClientRequest::GetPromptRequest(GetPromptRequest::new(
+        GetPromptRequestParams::new(TOOLTEST_FIX_LOOP_PROMPT_NAME.to_string()),
+    )))
     .await;
     let result = get_prompt_from_response(response).expect("get prompt response");
     let message = result.messages.first().expect("prompt message");
@@ -297,7 +292,7 @@ async fn get_prompt_returns_fix_loop_literal() {
 async fn list_resources_includes_fix_loop() {
     let response = send_request(ClientRequest::ListResourcesRequest(ListResourcesRequest {
         method: Default::default(),
-        params: Some(PaginatedRequestParam { cursor: None }),
+        params: Some(PaginatedRequestParams::default()),
         extensions: Default::default(),
     }))
     .await;
@@ -311,13 +306,11 @@ async fn list_resources_includes_fix_loop() {
 
 #[tokio::test]
 async fn read_resource_returns_fix_loop_text() {
-    let response = send_request(ClientRequest::ReadResourceRequest(ReadResourceRequest {
-        method: Default::default(),
-        params: ReadResourceRequestParam {
-            uri: TOOLTEST_FIX_LOOP_RESOURCE_URI.to_string(),
-        },
-        extensions: Default::default(),
-    }))
+    let response = send_request(ClientRequest::ReadResourceRequest(
+        ReadResourceRequest::new(ReadResourceRequestParams::new(
+            TOOLTEST_FIX_LOOP_RESOURCE_URI.to_string(),
+        )),
+    ))
     .await;
     let result = read_resource_from_response(response).expect("read resource response");
     let content = result.contents.first().expect("resource content");
@@ -328,14 +321,9 @@ async fn read_resource_returns_fix_loop_text() {
 
 #[tokio::test]
 async fn get_prompt_unknown_returns_error() {
-    let response = send_request(ClientRequest::GetPromptRequest(GetPromptRequest {
-        method: Default::default(),
-        params: GetPromptRequestParam {
-            name: "unknown".to_string(),
-            arguments: None,
-        },
-        extensions: Default::default(),
-    }))
+    let response = send_request(ClientRequest::GetPromptRequest(GetPromptRequest::new(
+        GetPromptRequestParams::new("unknown".to_string()),
+    )))
     .await;
     let (error, _) = response.into_error().expect("error response");
     assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
@@ -343,13 +331,11 @@ async fn get_prompt_unknown_returns_error() {
 
 #[tokio::test]
 async fn read_resource_unknown_returns_error() {
-    let response = send_request(ClientRequest::ReadResourceRequest(ReadResourceRequest {
-        method: Default::default(),
-        params: ReadResourceRequestParam {
-            uri: "tooltest://guides/unknown".to_string(),
-        },
-        extensions: Default::default(),
-    }))
+    let response = send_request(ClientRequest::ReadResourceRequest(
+        ReadResourceRequest::new(ReadResourceRequestParams::new(
+            "tooltest://guides/unknown".to_string(),
+        )),
+    ))
     .await;
     let (error, _) = response.into_error().expect("error response");
     assert_eq!(error.code, ErrorCode::RESOURCE_NOT_FOUND);
@@ -359,7 +345,7 @@ async fn read_resource_unknown_returns_error() {
 async fn response_helpers_return_none_for_errors() {
     let response = ServerJsonRpcMessage::error(
         rmcp::ErrorData::invalid_params("boom", None),
-        NumberOrString::Number(1),
+        Some(NumberOrString::Number(1)),
     );
     assert!(list_tools_from_response(response.clone()).is_none());
     assert!(list_prompts_from_response(response.clone()).is_none());
@@ -383,11 +369,8 @@ async fn response_helpers_return_none_for_unexpected_results() {
 
 #[test]
 fn prompt_text_from_message_returns_none_for_non_text() {
-    let resource = rmcp::model::RawResource::new("tooltest://example", "example").no_annotation();
-    let message = rmcp::model::PromptMessage {
-        role: rmcp::model::PromptMessageRole::User,
-        content: rmcp::model::PromptMessageContent::ResourceLink { link: resource },
-    };
+    let resource = rmcp::model::Resource::new("tooltest://example", "example");
+    let message = rmcp::model::PromptMessage::new_resource_link(rmcp::model::Role::User, resource);
     assert!(prompt_text_from_message(&message).is_none());
 }
 
@@ -481,14 +464,11 @@ async fn send_call_tool_request_with_name_unlocked(
     let (transport, incoming_tx, mut outgoing_rx) = test_transport();
     let running = rmcp::service::serve_directly(McpServer::new(), transport, None);
     let message = ClientJsonRpcMessage::request(
-        ClientRequest::CallToolRequest(CallToolRequest {
-            method: Default::default(),
-            params: CallToolRequestParam {
-                name: name.to_string().into(),
-                arguments,
-            },
-            extensions: Default::default(),
-        }),
+        ClientRequest::CallToolRequest(CallToolRequest::new({
+            let mut params = CallToolRequestParams::new(name.to_string());
+            params.arguments = arguments;
+            params
+        })),
         NumberOrString::Number(1),
     );
     incoming_tx.send(message).expect("send");
@@ -514,14 +494,9 @@ async fn send_http_test_server_call(name: &str) -> ServerJsonRpcMessage {
     let (transport, incoming_tx, mut outgoing_rx) = test_transport();
     let running = rmcp::service::serve_directly(HttpTestServer::new(), transport, None);
     let message = ClientJsonRpcMessage::request(
-        ClientRequest::CallToolRequest(CallToolRequest {
-            method: Default::default(),
-            params: CallToolRequestParam {
-                name: name.to_string().into(),
-                arguments: None,
-            },
-            extensions: Default::default(),
-        }),
+        ClientRequest::CallToolRequest(CallToolRequest::new(CallToolRequestParams::new(
+            name.to_string(),
+        ))),
         NumberOrString::Number(1),
     );
     incoming_tx.send(message).expect("send");
@@ -659,11 +634,7 @@ async fn call_tool_runs_stdio_smoke() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn call_tool_runs_http_target() {
-    let http_config = StreamableHttpServerConfig {
-        stateful_mode: true,
-        sse_keep_alive: None,
-        ..Default::default()
-    };
+    let http_config = StreamableHttpServerConfig::default().with_sse_keep_alive(None);
     let service: StreamableHttpService<HttpTestServer, LocalSessionManager> =
         StreamableHttpService::new(
             || Ok(HttpTestServer::new()),
@@ -859,7 +830,7 @@ fn call_tool_result_from_response_returns_none_for_unexpected() {
     assert!(call_tool_result_from_response(response).is_none());
     let error = ServerJsonRpcMessage::error(
         rmcp::ErrorData::invalid_params("boom", None),
-        NumberOrString::Number(4),
+        Some(NumberOrString::Number(4)),
     );
     assert!(call_tool_result_from_response(error).is_none());
 }
@@ -1177,7 +1148,7 @@ impl HttpTestServer {
 impl ServerHandler for HttpTestServer {
     fn list_tools(
         &self,
-        _request: Option<PaginatedRequestParam>,
+        _request: Option<PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListToolsResult, rmcp::ErrorData>> + Send + '_
     {
@@ -1189,13 +1160,14 @@ impl ServerHandler for HttpTestServer {
 
     fn call_tool(
         &self,
-        request: CallToolRequestParam,
+        request: CallToolRequestParams,
         _context: rmcp::service::RequestContext<RoleServer>,
-    ) -> impl std::future::Future<Output = Result<CallToolResult, rmcp::ErrorData>> + Send + '_
-    {
+    ) -> impl std::future::Future<Output = Result<rmcp::model::CallToolResponse, rmcp::ErrorData>>
+           + Send
+           + '_ {
         let name = request.name;
         std::future::ready(if name.as_ref() == "echo" {
-            Ok(CallToolResult::structured(json!({ "status": "ok" })))
+            Ok(CallToolResult::structured(json!({ "status": "ok" })).into())
         } else {
             Err(rmcp::ErrorData::invalid_params(
                 format!("tool '{name}' not found"),

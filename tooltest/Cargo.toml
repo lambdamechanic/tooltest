@@ -40,7 +40,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 tooltest-core = { path = "../tooltest-core", version = "0.4.2" }
 
 [dev-dependencies]
-chrono = "0.4"
+jiff = "1"
 serde_json = "1"
 tooltest-test-support = { path = "../tooltest-test-support" }
 toml = "0.8"

@@ -8,10 +8,10 @@ use super::test_server::{
     tool_stub, validate_expectations, write_response,
 };
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParam, ClientJsonRpcMessage, ClientNotification, ClientRequest,
-    Extensions, InitializeRequest, InitializeRequestParam, InitializedNotification, JsonRpcRequest,
-    JsonRpcVersion2_0, ListToolsRequest, PingRequest, RequestId, ServerJsonRpcMessage,
-    ServerResult,
+    CallToolRequest, CallToolRequestParams, ClientJsonRpcMessage, ClientNotification,
+    ClientRequest, Extensions, InitializeRequest, InitializeRequestParams, InitializedNotification,
+    JsonRpcRequest, JsonRpcVersion2_0, ListToolsRequest, PingRequest, RequestId,
+    ServerJsonRpcMessage, ServerResult,
 };
 use serde_json::json;
 
@@ -76,14 +76,9 @@ fn list_tools_line() -> String {
 }
 
 fn call_tool_line() -> String {
-    let request = ClientRequest::CallToolRequest(CallToolRequest {
-        method: Default::default(),
-        params: CallToolRequestParam {
-            name: "echo".to_string().into(),
-            arguments: None,
-        },
-        extensions: Extensions::default(),
-    });
+    let request = ClientRequest::CallToolRequest(CallToolRequest::new(CallToolRequestParams::new(
+        "echo".to_string(),
+    )));
     let message = ClientJsonRpcMessage::Request(JsonRpcRequest {
         jsonrpc: JsonRpcVersion2_0,
         id: RequestId::Number(2),
@@ -103,8 +98,9 @@ fn ping_line() -> String {
 }
 
 fn initialize_line() -> String {
-    let request =
-        ClientRequest::InitializeRequest(InitializeRequest::new(InitializeRequestParam::default()));
+    let request = ClientRequest::InitializeRequest(InitializeRequest::new(
+        InitializeRequestParams::default(),
+    ));
     let message = ClientJsonRpcMessage::Request(JsonRpcRequest {
         jsonrpc: JsonRpcVersion2_0,
         id: RequestId::Number(4),

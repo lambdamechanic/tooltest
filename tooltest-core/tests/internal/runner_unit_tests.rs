@@ -27,7 +27,9 @@ use crate::{
 };
 use hegel::{Database, HealthCheck, Hegel, Phase, Settings, TestCase, Verbosity};
 use jsonschema::draft202012;
-use rmcp::model::{CallToolResult, ClientJsonRpcMessage, ClientRequest, Content, ResourceContents};
+use rmcp::model::{
+    CallToolResult, ClientJsonRpcMessage, ClientRequest, ContentBlock, ResourceContents,
+};
 use rmcp::transport::Transport;
 use serde_json::{json, Number, Value as JsonValue};
 use std::cell::RefCell;
@@ -92,9 +94,10 @@ fn outcome_is_success(outcome: &RunOutcome) -> bool {
 
 fn trace_entry_with(name: &str, args: Option<JsonValue>, response: CallToolResult) -> TraceEntry {
     TraceEntry::tool_call_with_response(
-        ToolInvocation {
-            name: name.to_string().into(),
-            arguments: args.and_then(|value| value.as_object().cloned()),
+        {
+            let mut invocation = ToolInvocation::new(name.to_string());
+            invocation.arguments = args.and_then(|value| value.as_object().cloned());
+            invocation
         },
         response,
     )
@@ -299,7 +302,7 @@ fn apply_default_assertions_reports_tool_error() {
     let entry = trace_entry_with(
         "echo",
         None,
-        CallToolResult::error(vec![Content::text("boom")]),
+        CallToolResult::error(vec![ContentBlock::text("boom")]),
     );
     let validators = BTreeMap::new();
     let (invocation, response) = entry.as_tool_call().expect("tool call");
@@ -313,7 +316,7 @@ fn apply_default_assertions_allows_tool_error_when_allowed() {
     let entry = trace_entry_with(
         "echo",
         None,
-        CallToolResult::error(vec![Content::text("boom")]),
+        CallToolResult::error(vec![ContentBlock::text("boom")]),
     );
     let validators = BTreeMap::new();
     let (invocation, response) = entry.as_tool_call().expect("tool call");
@@ -333,7 +336,7 @@ fn apply_default_assertions_allows_missing_structured_content() {
     let entry = trace_entry_with(
         "echo",
         None,
-        CallToolResult::success(vec![Content::text("ok")]),
+        CallToolResult::success(vec![ContentBlock::text("ok")]),
     );
     let mut validators = BTreeMap::new();
     validators.insert("echo".to_string(), validator);
@@ -404,7 +407,7 @@ fn apply_response_assertions_handles_empty_rules() {
     let entry = trace_entry_with(
         "echo",
         Some(json!({ "flag": true })),
-        CallToolResult::success(vec![Content::text("ok")]),
+        CallToolResult::success(vec![ContentBlock::text("ok")]),
     );
     let assertions = AssertionSet::default();
     let (invocation, response) = entry.as_tool_call().expect("tool call");
@@ -417,7 +420,7 @@ fn apply_response_assertions_reports_pointer_missing() {
     let entry = trace_entry_with(
         "echo",
         Some(json!({ "flag": true })),
-        CallToolResult::success(vec![Content::text("ok")]),
+        CallToolResult::success(vec![ContentBlock::text("ok")]),
     );
     let assertions = AssertionSet {
         rules: vec![AssertionRule::Response(ResponseAssertion {
@@ -439,7 +442,7 @@ fn apply_response_assertions_reports_value_mismatch() {
     let entry = trace_entry_with(
         "echo",
         Some(json!({ "flag": true })),
-        CallToolResult::success(vec![Content::text("ok")]),
+        CallToolResult::success(vec![ContentBlock::text("ok")]),
     );
     let assertions = AssertionSet {
         rules: vec![AssertionRule::Response(ResponseAssertion {
@@ -461,7 +464,7 @@ fn apply_response_assertions_skips_tool_mismatch() {
     let entry = trace_entry_with(
         "echo",
         Some(json!({ "flag": true })),
-        CallToolResult::success(vec![Content::text("ok")]),
+        CallToolResult::success(vec![ContentBlock::text("ok")]),
     );
     let assertions = AssertionSet {
         rules: vec![AssertionRule::Response(ResponseAssertion {
@@ -483,7 +486,7 @@ fn apply_response_assertions_supports_unscoped_rules() {
     let entry = trace_entry_with(
         "echo",
         Some(json!({ "flag": true })),
-        CallToolResult::success(vec![Content::text("ok")]),
+        CallToolResult::success(vec![ContentBlock::text("ok")]),
     );
     let assertions = AssertionSet {
         rules: vec![AssertionRule::Response(ResponseAssertion {
@@ -505,7 +508,7 @@ fn apply_response_assertions_skips_non_response_rules() {
     let entry = trace_entry_with(
         "echo",
         Some(json!({ "flag": true })),
-        CallToolResult::success(vec![Content::text("ok")]),
+        CallToolResult::success(vec![ContentBlock::text("ok")]),
     );
     let assertions = AssertionSet {
         rules: vec![AssertionRule::Sequence(SequenceAssertion {
@@ -523,12 +526,9 @@ fn apply_response_assertions_skips_non_response_rules() {
 
 #[test]
 fn attach_response_updates_last_tool_call() {
-    let invocation = ToolInvocation {
-        name: "echo".to_string().into(),
-        arguments: Some(JsonObject::new()),
-    };
+    let invocation = ToolInvocation::new("echo".to_string()).with_arguments(JsonObject::new());
     let mut trace = vec![TraceEntry::tool_call(invocation)];
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     attach_response(&mut trace, response.clone());
     let (_, stored) = trace[0].as_tool_call().expect("tool call");
     assert_eq!(stored, Some(&response));
@@ -537,22 +537,16 @@ fn attach_response_updates_last_tool_call() {
 #[test]
 fn attach_response_ignores_non_tool_call() {
     let mut trace = vec![TraceEntry::list_tools()];
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     attach_response(&mut trace, response);
     assert!(is_list_tools(&trace[0]));
-    let invocation = ToolInvocation {
-        name: "echo".to_string().into(),
-        arguments: None,
-    };
+    let invocation = ToolInvocation::new("echo".to_string());
     assert!(!is_list_tools(&TraceEntry::tool_call(invocation)));
 }
 
 #[test]
 fn attach_failure_reason_updates_last_tool_call() {
-    let invocation = ToolInvocation {
-        name: "echo".to_string().into(),
-        arguments: Some(JsonObject::new()),
-    };
+    let invocation = ToolInvocation::new("echo".to_string()).with_arguments(JsonObject::new());
     let mut trace = vec![TraceEntry::tool_call(invocation)];
     attach_failure_reason(&mut trace, "failure".to_string());
     assert!(matches!(
@@ -569,10 +563,7 @@ fn attach_failure_reason_ignores_non_tool_call() {
     let mut trace = vec![TraceEntry::list_tools()];
     attach_failure_reason(&mut trace, "failure".to_string());
     assert!(is_list_tools(&trace[0]));
-    let invocation = ToolInvocation {
-        name: "echo".to_string().into(),
-        arguments: None,
-    };
+    let invocation = ToolInvocation::new("echo".to_string());
     assert!(!is_list_tools(&TraceEntry::tool_call(invocation)));
 }
 
@@ -581,7 +572,7 @@ fn apply_sequence_assertions_handles_empty_rules() {
     let entry = trace_entry_with(
         "echo",
         None,
-        CallToolResult::success(vec![Content::text("ok")]),
+        CallToolResult::success(vec![ContentBlock::text("ok")]),
     );
     let assertions = AssertionSet::default();
     let result = apply_sequence_assertions(&assertions, &[entry]);
@@ -593,7 +584,7 @@ fn apply_sequence_assertions_reports_invalid_target() {
     let entry = trace_entry_with(
         "echo",
         None,
-        CallToolResult::success(vec![Content::text("ok")]),
+        CallToolResult::success(vec![ContentBlock::text("ok")]),
     );
     let assertions = AssertionSet {
         rules: vec![AssertionRule::Sequence(SequenceAssertion {
@@ -613,7 +604,7 @@ fn apply_sequence_assertions_skips_non_sequence_rules() {
     let entry = trace_entry_with(
         "echo",
         None,
-        CallToolResult::success(vec![Content::text("ok")]),
+        CallToolResult::success(vec![ContentBlock::text("ok")]),
     );
     let assertions = AssertionSet {
         rules: vec![AssertionRule::Response(ResponseAssertion {
@@ -634,7 +625,7 @@ fn apply_sequence_assertions_accepts_passing_checks() {
     let entry = trace_entry_with(
         "echo",
         None,
-        CallToolResult::success(vec![Content::text("ok")]),
+        CallToolResult::success(vec![ContentBlock::text("ok")]),
     );
     let assertions = AssertionSet {
         rules: vec![AssertionRule::Sequence(SequenceAssertion {
@@ -780,7 +771,7 @@ async fn run_with_session_state_machine_rejects_invalid_schema() {
         }),
         None,
     );
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let config = RunConfig::new();
@@ -800,7 +791,7 @@ async fn run_with_session_state_machine_rejects_non_object_schema() {
         }),
         None,
     );
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let config = RunConfig::new();
@@ -820,7 +811,7 @@ async fn run_with_session_state_machine_reports_strategy_error() {
         }),
         None,
     );
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let config = RunConfig::new();
@@ -835,7 +826,7 @@ async fn run_with_session_state_machine_reports_strategy_error() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_reports_list_tools_error() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response).with_list_tools_error(ErrorData::new(
         ErrorCode::INTERNAL_ERROR,
         "nope",
@@ -850,7 +841,7 @@ async fn run_with_session_reports_list_tools_error() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_no_crash_fails_on_list_tools_error() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response).with_list_tools_error(ErrorData::new(
         ErrorCode::INTERNAL_ERROR,
         "nope",
@@ -866,7 +857,7 @@ async fn run_with_session_no_crash_fails_on_list_tools_error() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_reports_pre_run_hook_failure_before_validation() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let config = RunConfig::new().with_pre_run_hook(PreRunHook::new("exit 7"));
@@ -878,7 +869,7 @@ async fn run_with_session_reports_pre_run_hook_failure_before_validation() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_reports_pre_run_hook_start_failure() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let missing_cwd = temp_path("missing-pre-run-cwd");
@@ -915,7 +906,7 @@ async fn run_with_session_reports_pre_run_hook_failure_during_execution() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_applies_pre_run_hook_env() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let mut hook = PreRunHook::new("test \"$HOOK_ENV\" = \"ok\"");
@@ -937,7 +928,7 @@ async fn run_with_session_warns_on_invalid_output_schema() {
             "properties": { "value": { "type": "string", "pattern": "[" } }
         })),
     );
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let session = connect_runner_transport(transport).await.expect("connect");
 
@@ -959,7 +950,7 @@ async fn run_with_session_warns_on_invalid_output_schema() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_reports_no_eligible_tools_with_predicate() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let predicate: ToolPredicate = Arc::new(|_name, _input| false);
@@ -972,7 +963,7 @@ async fn run_with_session_reports_no_eligible_tools_with_predicate() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_reports_no_eligible_tools_with_name_filter() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let predicate: ToolNamePredicate = Arc::new(|_name| false);
@@ -984,7 +975,7 @@ async fn run_with_session_reports_no_eligible_tools_with_name_filter() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_reports_no_tools_from_server() {
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new_with_tools(Vec::new(), response);
     let session = connect_runner_transport(transport).await.expect("connect");
 
@@ -995,7 +986,7 @@ async fn run_with_session_reports_no_tools_from_server() {
 #[tokio::test(flavor = "current_thread")]
 async fn run_with_session_rejects_current_thread_runtime() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let session = connect_runner_transport(transport).await.expect("connect");
 
@@ -1006,7 +997,7 @@ async fn run_with_session_rejects_current_thread_runtime() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_reports_legacy_failure_path() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::error(vec![Content::text("boom")]);
+    let response = CallToolResult::error(vec![ContentBlock::text("boom")]);
     let transport = RunnerTransport::new(tool, response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let config = RunConfig::new().with_in_band_error_forbidden(true);
@@ -1032,7 +1023,7 @@ async fn run_with_session_state_machine_success_executes_sequence() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_state_machine_reports_default_assertion_failure() {
     let tool = tool_with_schemas("echo", json!({ "type": "object", "properties": {} }), None);
-    let response = CallToolResult::error(vec![Content::text("boom")]);
+    let response = CallToolResult::error(vec![ContentBlock::text("boom")]);
     let transport = RunnerTransport::new(tool, response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let config = RunConfig::new().with_in_band_error_forbidden(true);
@@ -1048,7 +1039,7 @@ async fn run_with_session_state_machine_reports_default_assertion_failure() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_state_machine_allows_in_band_error_by_default() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::error(vec![Content::text("boom")]);
+    let response = CallToolResult::error(vec![ContentBlock::text("boom")]);
     let transport = RunnerTransport::new(tool, response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let config = RunConfig::new()
@@ -1068,7 +1059,7 @@ async fn run_with_session_state_machine_requires_structured_content_on_error_wit
         "required": ["error"]
     });
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), Some(output_schema));
-    let response = CallToolResult::error(vec![Content::text("boom")]);
+    let response = CallToolResult::error(vec![ContentBlock::text("boom")]);
     let transport = RunnerTransport::new(tool, response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let coverage = CoverageLint::new(
@@ -1108,12 +1099,9 @@ async fn run_with_session_state_machine_accepts_structured_content_on_error_with
         "required": ["error"]
     });
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), Some(output_schema));
-    let response = CallToolResult {
-        content: vec![Content::text("boom")],
-        structured_content: Some(json!({ "error": "boom" })),
-        is_error: Some(true),
-        meta: None,
-    };
+    let mut response = CallToolResult::success(vec![ContentBlock::text("boom")]);
+    response.structured_content = Some(json!({ "error": "boom" }));
+    response.is_error = Some(true);
     let transport = RunnerTransport::new(tool, response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let config = RunConfig::new()
@@ -1183,7 +1171,7 @@ async fn execute_state_machine_sequence_breaks_when_no_callable_tools() {
         }),
         None,
     );
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool.clone(), response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let tools = prepare_tools(vec![tool]);
@@ -1210,7 +1198,7 @@ async fn execute_state_machine_sequence_breaks_when_no_callable_tools() {
 #[tokio::test(flavor = "multi_thread")]
 async fn execute_state_machine_sequence_reports_generation_error() {
     let tool = tool_with_schemas("bad", json!({ "type": "string" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool.clone(), response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let tools = prepare_tools(vec![tool]);
@@ -1240,7 +1228,7 @@ async fn execute_state_machine_sequence_reports_generation_error() {
 #[tokio::test(flavor = "multi_thread")]
 async fn execute_state_machine_sequence_reports_session_error() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool.clone(), response).with_call_tool_error(
         ErrorData::new(ErrorCode::INTERNAL_ERROR, "call failed", None),
     );
@@ -1302,7 +1290,7 @@ async fn execute_state_machine_sequence_full_trace_success_records_trace() {
 #[tokio::test(flavor = "multi_thread")]
 async fn execute_state_machine_sequence_full_trace_reports_generation_error() {
     let tool = tool_with_schemas("bad", json!({ "type": "string" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool.clone(), response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let tools = prepare_tools(vec![tool]);
@@ -1336,7 +1324,7 @@ async fn execute_state_machine_sequence_full_trace_reports_generation_error() {
 #[tokio::test(flavor = "multi_thread")]
 async fn execute_state_machine_sequence_full_trace_reports_session_error() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool.clone(), response).with_call_tool_error(
         ErrorData::new(ErrorCode::INTERNAL_ERROR, "call failed", None),
     );
@@ -1397,7 +1385,7 @@ async fn run_with_session_no_crash_fails_on_panic() {
 #[tokio::test(flavor = "multi_thread")]
 async fn execute_state_machine_sequence_full_trace_reports_default_assertion_failure() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::error(vec![Content::text("boom")]);
+    let response = CallToolResult::error(vec![ContentBlock::text("boom")]);
     let transport = RunnerTransport::new(tool.clone(), response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let tools = prepare_tools(vec![tool]);
@@ -1429,7 +1417,7 @@ async fn execute_state_machine_sequence_full_trace_reports_default_assertion_fai
 #[tokio::test(flavor = "multi_thread")]
 async fn execute_state_machine_sequence_full_trace_reports_response_assertion_failure() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool.clone(), response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let assertions = AssertionSet {
@@ -1468,7 +1456,7 @@ async fn execute_state_machine_sequence_full_trace_reports_response_assertion_fa
 #[tokio::test(flavor = "multi_thread")]
 async fn execute_state_machine_sequence_full_trace_reports_sequence_assertion_failure() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool.clone(), response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let assertions = AssertionSet {
@@ -1512,7 +1500,7 @@ async fn execute_state_machine_sequence_full_trace_fails_on_minimum_length_short
         }),
         None,
     );
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool.clone(), response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let tools = prepare_tools(vec![tool]);
@@ -1542,7 +1530,7 @@ async fn execute_state_machine_sequence_full_trace_fails_on_minimum_length_short
 #[tokio::test(flavor = "multi_thread")]
 async fn list_phase_lint_error_stops_before_tool_calls() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let lint = StaticLint {
@@ -1563,7 +1551,7 @@ async fn list_phase_lint_error_stops_before_tool_calls() {
 #[tokio::test(flavor = "multi_thread")]
 async fn response_phase_lint_error_fails_after_response() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let lint = StaticLint {
@@ -1591,7 +1579,7 @@ async fn response_phase_lint_error_fails_after_response() {
 #[tokio::test(flavor = "multi_thread")]
 async fn warning_level_lint_does_not_fail_run() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let lint = StaticLint {
@@ -1634,7 +1622,7 @@ async fn run_result_surfaces_schema_and_lint_warnings() {
         "$defs": { "payload": { "type": "string" } }
     });
     let tool = tool_with_schemas("echo", input_schema, None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let lint = StaticLint {
@@ -1688,10 +1676,7 @@ fn lint_helpers_cover_defaults_and_suite_metadata() {
     assert!(noop
         .check_response(&crate::ResponseLintContext {
             tool: &stub_tool("noop"),
-            invocation: &ToolInvocation {
-                name: "noop".to_string().into(),
-                arguments: None,
-            },
+            invocation: &ToolInvocation::new("noop".to_string()),
             response: &CallToolResult::success(vec![]),
         })
         .is_empty());
@@ -1859,16 +1844,10 @@ fn no_crash_lint_allows_success_outcome() {
 #[test]
 fn max_structured_content_bytes_lint_allows_when_under_limit() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let invocation = ToolInvocation {
-        name: "echo".to_string().into(),
-        arguments: None,
-    };
-    let response = CallToolResult {
-        content: vec![Content::text("ok")],
-        structured_content: Some(json!({ "value": 1 })),
-        is_error: None,
-        meta: None,
-    };
+    let invocation = ToolInvocation::new("echo".to_string());
+    let mut response = CallToolResult::success(vec![ContentBlock::text("ok")]);
+    response.structured_content = Some(json!({ "value": 1 }));
+    response.is_error = None;
     let context = ResponseLintContext {
         tool: &tool,
         invocation: &invocation,
@@ -1892,16 +1871,10 @@ fn max_structured_content_bytes_lint_reports_when_structured_content_fails_to_se
     }
 
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let invocation = ToolInvocation {
-        name: "echo".to_string().into(),
-        arguments: None,
-    };
-    let response = CallToolResult {
-        content: vec![Content::text("ok")],
-        structured_content: Some(json!({ "value": 1 })),
-        is_error: None,
-        meta: None,
-    };
+    let invocation = ToolInvocation::new("echo".to_string());
+    let mut response = CallToolResult::success(vec![ContentBlock::text("ok")]);
+    response.structured_content = Some(json!({ "value": 1 }));
+    response.is_error = None;
     let context = ResponseLintContext {
         tool: &tool,
         invocation: &invocation,
@@ -2267,10 +2240,7 @@ fn json_schema_dialect_compat_lint_enforces_allowlist_and_defaults_missing_schem
 #[test]
 fn max_structured_content_bytes_lint_sizes_json_bytes_and_allows_missing() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let invocation = ToolInvocation {
-        name: "echo".to_string().into(),
-        arguments: None,
-    };
+    let invocation = ToolInvocation::new("echo".to_string());
     let structured = json!({ "text": "é" });
     let encoded = serde_json::to_vec(&structured).expect("encode structured");
     let lint = MaxStructuredContentBytesLint::new(
@@ -2281,12 +2251,9 @@ fn max_structured_content_bytes_lint_sizes_json_bytes_and_allows_missing() {
         ),
         encoded.len() - 1,
     );
-    let response = CallToolResult {
-        content: vec![Content::text("ok")],
-        structured_content: Some(structured),
-        is_error: None,
-        meta: None,
-    };
+    let mut response = CallToolResult::success(vec![ContentBlock::text("ok")]);
+    response.structured_content = Some(structured);
+    response.is_error = None;
     let context = ResponseLintContext {
         tool: &tool,
         invocation: &invocation,
@@ -2294,12 +2261,9 @@ fn max_structured_content_bytes_lint_sizes_json_bytes_and_allows_missing() {
     };
     assert_eq!(lint.check_response(&context).len(), 1);
 
-    let response_missing = CallToolResult {
-        content: vec![Content::text("ok")],
-        structured_content: None,
-        is_error: None,
-        meta: None,
-    };
+    let mut response_missing = CallToolResult::success(vec![ContentBlock::text("ok")]);
+    response_missing.structured_content = None;
+    response_missing.is_error = None;
     let context_missing = ResponseLintContext {
         tool: &tool,
         invocation: &invocation,
@@ -2315,16 +2279,10 @@ fn missing_structured_content_lint_triggers_when_schema_present() {
         json!({ "type": "object" }),
         Some(json!({ "type": "object" })),
     );
-    let invocation = ToolInvocation {
-        name: "echo".to_string().into(),
-        arguments: None,
-    };
-    let response = CallToolResult {
-        content: vec![Content::text("ok")],
-        structured_content: None,
-        is_error: None,
-        meta: None,
-    };
+    let invocation = ToolInvocation::new("echo".to_string());
+    let mut response = CallToolResult::success(vec![ContentBlock::text("ok")]);
+    response.structured_content = None;
+    response.is_error = None;
     let context = ResponseLintContext {
         tool: &tool,
         invocation: &invocation,
@@ -2341,16 +2299,10 @@ fn missing_structured_content_lint_triggers_when_schema_present() {
 #[test]
 fn max_structured_content_bytes_lint_respects_severity() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let invocation = ToolInvocation {
-        name: "echo".to_string().into(),
-        arguments: None,
-    };
-    let response = CallToolResult {
-        content: vec![Content::text("ok")],
-        structured_content: Some(json!({ "value": 1 })),
-        is_error: None,
-        meta: None,
-    };
+    let invocation = ToolInvocation::new("echo".to_string());
+    let mut response = CallToolResult::success(vec![ContentBlock::text("ok")]);
+    response.structured_content = Some(json!({ "value": 1 }));
+    response.is_error = None;
     let context = ResponseLintContext {
         tool: &tool,
         invocation: &invocation,
@@ -2393,16 +2345,10 @@ fn missing_structured_content_lint_respects_severity() {
         json!({ "type": "object" }),
         Some(json!({ "type": "object" })),
     );
-    let invocation = ToolInvocation {
-        name: "echo".to_string().into(),
-        arguments: None,
-    };
-    let response = CallToolResult {
-        content: vec![Content::text("ok")],
-        structured_content: None,
-        is_error: None,
-        meta: None,
-    };
+    let invocation = ToolInvocation::new("echo".to_string());
+    let mut response = CallToolResult::success(vec![ContentBlock::text("ok")]);
+    response.structured_content = None;
+    response.is_error = None;
     let context = ResponseLintContext {
         tool: &tool,
         invocation: &invocation,
@@ -2435,7 +2381,7 @@ fn missing_structured_content_lint_respects_severity() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_phase_lint_error_fails_after_run() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let lint = StaticLint {
@@ -2456,7 +2402,7 @@ async fn run_phase_lint_error_fails_after_run() {
 #[tokio::test(flavor = "multi_thread")]
 async fn response_lint_failure_reports_full_trace() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool.clone(), response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let tools = prepare_tools(vec![tool]);
@@ -2487,7 +2433,7 @@ async fn response_lint_failure_reports_full_trace() {
 #[tokio::test(flavor = "multi_thread")]
 async fn execute_state_machine_sequence_reports_response_assertion_failure() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool.clone(), response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let assertions = AssertionSet {
@@ -2524,7 +2470,7 @@ async fn execute_state_machine_sequence_reports_response_assertion_failure() {
 #[tokio::test(flavor = "multi_thread")]
 async fn execute_state_machine_sequence_reports_response_assertion_failure_on_error_response() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::error(vec![Content::text("boom")]);
+    let response = CallToolResult::error(vec![ContentBlock::text("boom")]);
     let transport = RunnerTransport::new(tool.clone(), response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let assertions = AssertionSet {
@@ -2561,7 +2507,7 @@ async fn execute_state_machine_sequence_reports_response_assertion_failure_on_er
 #[tokio::test(flavor = "multi_thread")]
 async fn execute_state_machine_sequence_reports_sequence_assertion_failure() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool.clone(), response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let assertions = AssertionSet {
@@ -2605,7 +2551,7 @@ async fn execute_state_machine_sequence_fails_on_minimum_length_shortfall() {
         }),
         None,
     );
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool.clone(), response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let tools = prepare_tools(vec![tool]);
@@ -2637,7 +2583,7 @@ fn finalize_state_machine_result_uses_fail_path() {
     let trace_entry = trace_entry_with(
         "echo",
         None,
-        CallToolResult::success(vec![Content::text("ok")]),
+        CallToolResult::success(vec![ContentBlock::text("ok")]),
     );
     let result = finalize_state_machine_result(
         RunnerOutcome::Failed(Box::new(FailureContext {
@@ -2663,7 +2609,7 @@ fn finalize_state_machine_result_suppresses_coverage_on_positive_error() {
     let trace_entry = trace_entry_with(
         "echo",
         None,
-        CallToolResult::error(vec![Content::text("boom")]),
+        CallToolResult::error(vec![ContentBlock::text("boom")]),
     );
     let result = finalize_state_machine_result(
         RunnerOutcome::Failed(Box::new(FailureContext {
@@ -2717,7 +2663,7 @@ async fn run_with_session_shrinks_failing_sequence_and_arguments() {
         }),
         None,
     );
-    let response = CallToolResult::error(vec![Content::text("boom")]);
+    let response = CallToolResult::error(vec![ContentBlock::text("boom")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -2773,12 +2719,12 @@ async fn run_stdio_reports_transport_error() {
 #[tokio::test(flavor = "multi_thread")]
 async fn runner_transport_ignores_unhandled_request() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let mut transport = RunnerTransport::new(tool, response);
     let request = ClientJsonRpcMessage::request(
         ClientRequest::ListPromptsRequest(rmcp::model::ListPromptsRequest {
             method: Default::default(),
-            params: Some(rmcp::model::PaginatedRequestParam { cursor: None }),
+            params: Some(rmcp::model::PaginatedRequestParams::default()),
             extensions: Default::default(),
         }),
         rmcp::model::NumberOrString::Number(1),
@@ -3439,7 +3385,7 @@ fn coverage_tracker_ignores_missing_structured_content() {
     let entry = trace_entry_with(
         "echo",
         None,
-        CallToolResult::success(vec![Content::text("ok")]),
+        CallToolResult::success(vec![ContentBlock::text("ok")]),
     );
 
     let (_, response) = entry.as_tool_call().expect("tool call entry");
@@ -3455,7 +3401,7 @@ fn coverage_tracker_skips_error_responses() {
     let config = StateMachineConfig::default().with_mine_text(true);
     let tools = prepare_tools(tools);
     let mut tracker = CoverageTracker::new(&tools, &config, 1);
-    let response = CallToolResult::error(vec![Content::text("oops")]);
+    let response = CallToolResult::error(vec![ContentBlock::text("oops")]);
 
     tracker.mine_response("echo", &response);
 
@@ -3470,13 +3416,13 @@ fn coverage_tracker_mines_resource_text() {
     let tools = prepare_tools(tools);
     let mut tracker = CoverageTracker::new(&tools, &config, 1);
     let response = CallToolResult::success(vec![
-        Content::resource(ResourceContents::TextResourceContents {
+        ContentBlock::resource(ResourceContents::TextResourceContents {
             uri: "file://alpha".to_string(),
             mime_type: Some("text/plain".to_string()),
             text: "alpha beta".to_string(),
             meta: None,
         }),
-        Content::resource(ResourceContents::BlobResourceContents {
+        ContentBlock::resource(ResourceContents::BlobResourceContents {
             uri: "file://blob".to_string(),
             mime_type: Some("application/octet-stream".to_string()),
             blob: "AAAA".to_string(),
@@ -3510,7 +3456,7 @@ fn coverage_tracker_mines_text_content() {
     let config = StateMachineConfig::default().with_mine_text(true);
     let tools = prepare_tools(tools);
     let mut tracker = CoverageTracker::new(&tools, &config, 1);
-    let response = CallToolResult::success(vec![Content::text("beta 2")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("beta 2")]);
 
     tracker.mine_response("echo", &response);
 
@@ -3525,16 +3471,13 @@ fn coverage_tracker_truncates_uncallable_call_history() {
     let tools = prepare_tools(tools);
     let mut tracker = CoverageTracker::new(&tools, &config, 2);
     for index in 0..3 {
-        let invocation = ToolInvocation {
-            name: "echo".into(),
-            arguments: Some(
-                serde_json::json!({ "idx": index })
-                    .as_object()
-                    .cloned()
-                    .unwrap(),
-            ),
-        };
-        let response = CallToolResult::error(vec![Content::text("fail")]);
+        let invocation = ToolInvocation::new("echo").with_arguments(
+            serde_json::json!({ "idx": index })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+        let response = CallToolResult::error(vec![ContentBlock::text("fail")]);
         tracker.record_call(&invocation, &response);
         tracker.record_failure("echo");
     }
@@ -3573,16 +3516,13 @@ fn coverage_tracker_includes_empty_uncallable_trace_for_never_invoked_tool() {
     let config = StateMachineConfig::default();
     let tools = prepare_tools(tools);
     let mut tracker = CoverageTracker::new(&tools, &config, 1);
-    let invocation = ToolInvocation {
-        name: "alpha".into(),
-        arguments: Some(
-            serde_json::json!({ "idx": 0 })
-                .as_object()
-                .cloned()
-                .unwrap(),
-        ),
-    };
-    let response = CallToolResult::error(vec![Content::text("fail")]);
+    let invocation = ToolInvocation::new("alpha").with_arguments(
+        serde_json::json!({ "idx": 0 })
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
+    let response = CallToolResult::error(vec![ContentBlock::text("fail")]);
     tracker.record_call(&invocation, &response);
     tracker.record_failure("alpha");
 
@@ -3599,16 +3539,13 @@ fn coverage_tracker_merge_skips_empty_uncallable_calls() {
     let config = StateMachineConfig::default();
     let prepared_tools = prepare_tools(tools);
     let mut source = CoverageTracker::new(&prepared_tools, &config, 0);
-    let invocation = ToolInvocation {
-        name: "echo".into(),
-        arguments: Some(
-            serde_json::json!({ "idx": 0 })
-                .as_object()
-                .cloned()
-                .unwrap(),
-        ),
-    };
-    let response = CallToolResult::error(vec![Content::text("fail")]);
+    let invocation = ToolInvocation::new("echo").with_arguments(
+        serde_json::json!({ "idx": 0 })
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
+    let response = CallToolResult::error(vec![ContentBlock::text("fail")]);
     source.record_call(&invocation, &response);
     source.record_failure("echo");
 
@@ -3963,7 +3900,7 @@ fn trace_entry_with_accepts_object_args() {
     let entry = trace_entry_with(
         "echo",
         Some(json!({ "value": "ok" })),
-        CallToolResult::success(vec![Content::text("ok")]),
+        CallToolResult::success(vec![ContentBlock::text("ok")]),
     );
     let (invocation, _) = entry.as_tool_call().expect("tool call");
     let args = invocation.arguments.clone().expect("arguments");
@@ -3975,7 +3912,7 @@ fn trace_entry_with_ignores_non_object_args() {
     let entry = trace_entry_with(
         "echo",
         Some(json!(true)),
-        CallToolResult::success(vec![Content::text("ok")]),
+        CallToolResult::success(vec![ContentBlock::text("ok")]),
     );
     let (invocation, _) = entry.as_tool_call().expect("tool call");
     assert!(invocation.arguments.is_none());
@@ -3984,7 +3921,7 @@ fn trace_entry_with_ignores_non_object_args() {
 #[tokio::test(flavor = "multi_thread")]
 async fn execute_state_machine_sequence_breaks_on_mid_sequence_predicate_exhaustion() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool.clone(), response);
     let session = connect_runner_transport(transport).await.expect("connect");
     let tools = prepare_tools(vec![tool]);
@@ -4084,7 +4021,7 @@ async fn run_with_session_preserves_positive_failure_across_shortfall_probes() {
     }
 
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -4128,7 +4065,7 @@ async fn run_with_session_preserves_positive_failure_across_shortfall_probes() {
 async fn run_with_session_stops_when_caller_future_is_dropped() {
     use rmcp::model::{
         InitializeResult, JsonRpcMessage, JsonRpcResponse, JsonRpcVersion2_0, ListToolsResult,
-        ServerInfo, ServerJsonRpcMessage, ServerResult,
+        ServerJsonRpcMessage, ServerResult,
     };
     use rmcp::RoleClient;
     use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
@@ -4156,25 +4093,16 @@ async fn run_with_session_stops_when_caller_future_is_dropped() {
                 if let JsonRpcMessage::Request(request) = item {
                     let result = match request.request {
                         ClientRequest::InitializeRequest(_) => {
-                            Some(ServerResult::InitializeResult(InitializeResult {
-                                protocol_version: ServerInfo::default().protocol_version,
-                                capabilities: ServerInfo::default().capabilities,
-                                server_info: ServerInfo::default().server_info,
-                                instructions: None,
-                            }))
+                            Some(ServerResult::InitializeResult(InitializeResult::default()))
                         }
-                        ClientRequest::ListToolsRequest(_) => {
-                            Some(ServerResult::ListToolsResult(ListToolsResult {
-                                tools: vec![tool],
-                                next_cursor: None,
-                                meta: None,
-                            }))
-                        }
+                        ClientRequest::ListToolsRequest(_) => Some(ServerResult::ListToolsResult(
+                            ListToolsResult::with_all_items(vec![tool]),
+                        )),
                         ClientRequest::CallToolRequest(_) => {
                             call_started.notify_one();
                             release_call.notified().await;
                             Some(ServerResult::CallToolResult(CallToolResult::success(vec![
-                                Content::text("ok"),
+                                ContentBlock::text("ok"),
                             ])))
                         }
                         _ => None,

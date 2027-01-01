@@ -38,7 +38,7 @@ fn compile_output_schema_accepts_draft_06() {
         "type": "object"
     });
     let validator = compile_output_schema(schema.as_object().expect("schema object"));
-    assert!(validator.is_ok());
+    validator.expect("compile Draft 6 schema");
 }
 
 #[test]

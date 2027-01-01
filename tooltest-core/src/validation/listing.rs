@@ -104,12 +104,8 @@ pub async fn list_tools_with_session(
     schema: &SchemaConfig,
 ) -> Result<Vec<Tool>, ListToolsError> {
     let tools = session.list_tools().await?;
-    let payload = serde_json::to_value(&rmcp::model::ListToolsResult {
-        tools,
-        next_cursor: None,
-        meta: None,
-    })
-    .unwrap_or(serde_json::Value::Null);
+    let payload = serde_json::to_value(rmcp::model::ListToolsResult::with_all_items(tools))
+        .unwrap_or(serde_json::Value::Null);
     let parsed = parse_list_tools(payload, schema)?;
     Ok(parsed.tools)
 }

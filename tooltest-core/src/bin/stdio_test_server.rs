@@ -5,8 +5,7 @@ use std::io::BufRead;
 
 use rmcp::model::{
     CallToolResult, ClientJsonRpcMessage, ClientRequest, InitializeResult, JsonRpcMessage,
-    JsonRpcResponse, JsonRpcVersion2_0, RequestId, ServerInfo, ServerJsonRpcMessage, ServerResult,
-    Tool,
+    JsonRpcResponse, JsonRpcVersion2_0, RequestId, ServerJsonRpcMessage, ServerResult, Tool,
 };
 use serde_json::json;
 
@@ -92,22 +91,21 @@ fn tool_with_schemas(
     input_schema: serde_json::Value,
     output_schema: Option<serde_json::Value>,
 ) -> Tool {
-    Tool {
-        name: name.to_string().into(),
-        title: None,
-        description: None,
-        input_schema: std::sync::Arc::new(
-            input_schema
-                .as_object()
-                .cloned()
-                .expect("input schema object"),
-        ),
-        output_schema: output_schema.map(|schema| {
+    {
+        let mut tool = Tool::new_with_raw(
+            name.to_string(),
+            None,
+            std::sync::Arc::new(
+                input_schema
+                    .as_object()
+                    .cloned()
+                    .expect("input schema object"),
+            ),
+        );
+        tool.output_schema = output_schema.map(|schema| {
             std::sync::Arc::new(schema.as_object().cloned().expect("output schema object"))
-        }),
-        annotations: None,
-        icons: None,
-        meta: None,
+        });
+        tool
     }
 }
 
@@ -123,11 +121,7 @@ fn list_tools_response(id: RequestId, tools: Vec<Tool>) -> ServerJsonRpcMessage 
     ServerJsonRpcMessage::Response(JsonRpcResponse {
         jsonrpc: JsonRpcVersion2_0,
         id,
-        result: ServerResult::ListToolsResult(rmcp::model::ListToolsResult {
-            tools,
-            next_cursor: None,
-            meta: None,
-        }),
+        result: ServerResult::ListToolsResult(rmcp::model::ListToolsResult::with_all_items(tools)),
     })
 }
 
@@ -135,11 +129,6 @@ fn init_response(id: RequestId) -> ServerJsonRpcMessage {
     ServerJsonRpcMessage::Response(JsonRpcResponse {
         jsonrpc: JsonRpcVersion2_0,
         id,
-        result: ServerResult::InitializeResult(InitializeResult {
-            protocol_version: ServerInfo::default().protocol_version,
-            capabilities: ServerInfo::default().capabilities,
-            server_info: ServerInfo::default().server_info,
-            instructions: None,
-        }),
+        result: ServerResult::InitializeResult(InitializeResult::default()),
     })
 }

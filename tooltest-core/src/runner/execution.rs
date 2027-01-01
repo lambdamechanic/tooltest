@@ -445,9 +445,10 @@ mod tests {
     }
 
     fn sample_failure(reason: &str, args: Option<serde_json::Value>) -> FailureContext {
-        let invocation = ToolInvocation {
-            name: "echo".to_string().into(),
-            arguments: args.and_then(|v| v.as_object().cloned()),
+        let invocation = {
+            let mut invocation = ToolInvocation::new("echo".to_string());
+            invocation.arguments = args.and_then(|v| v.as_object().cloned());
+            invocation
         };
         FailureContext {
             failure: RunFailure::new(reason.to_string()),
@@ -627,10 +628,7 @@ mod tests {
         uncallable_traces.insert(
             "echo".to_string(),
             vec![UncallableToolCall {
-                input: ToolInvocation {
-                    name: "echo".to_string().into(),
-                    arguments: None,
-                },
+                input: ToolInvocation::new("echo".to_string()),
                 output: Some(CallToolResult::success(vec![])),
                 error: None,
                 timestamp: "2026-01-01T00:00:00Z".to_string(),

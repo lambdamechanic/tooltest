@@ -253,10 +253,7 @@ fn trace_entry_list_tools_with_failure_sets_reason() {
 
 #[test]
 fn trace_entry_tool_call_variants_report_payloads() {
-    let invocation = CallToolRequestParam {
-        name: "echo".to_string().into(),
-        arguments: None,
-    };
+    let invocation = CallToolRequestParam::new("echo".to_string());
     let entry = TraceEntry::tool_call(invocation.clone());
     let (seen_invocation, response) = entry.as_tool_call().expect("tool call");
     assert_eq!(seen_invocation.name.as_ref(), "echo");

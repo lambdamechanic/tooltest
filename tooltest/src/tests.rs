@@ -7,8 +7,8 @@ use std::sync::OnceLock;
 
 use clap::{CommandFactory, Parser};
 use rmcp::model::{
-    CallToolResult, ClientJsonRpcMessage, ClientRequest, Content, ListPromptsRequest,
-    NumberOrString, PaginatedRequestParam, Tool,
+    CallToolResult, ClientJsonRpcMessage, ClientRequest, ContentBlock, ListPromptsRequest,
+    NumberOrString, PaginatedRequestParams, Tool,
 };
 use rmcp::transport::Transport;
 use serde_json::json;
@@ -327,16 +327,7 @@ async fn list_tools_with_session_reports_errors_in_cli_tests() {
 
     let mut input_schema = serde_json::Map::new();
     input_schema.insert("type".to_string(), serde_json::Value::Bool(false));
-    let tool = Tool {
-        name: "bad".to_string().into(),
-        title: None,
-        description: None,
-        input_schema: Arc::new(input_schema),
-        output_schema: None,
-        annotations: None,
-        icons: None,
-        meta: None,
-    };
+    let tool = Tool::new_with_raw("bad".to_string(), None, Arc::new(input_schema));
     let transport = ListToolsTransport::new(vec![tool]);
     let driver = SessionDriver::connect_with_transport::<
         ListToolsTransport,
@@ -368,7 +359,7 @@ async fn faulty_list_tools_transport_handles_unhandled_request_and_close_in_cli_
     let request = ClientJsonRpcMessage::request(
         ClientRequest::ListPromptsRequest(ListPromptsRequest {
             method: Default::default(),
-            params: Some(PaginatedRequestParam { cursor: None }),
+            params: Some(PaginatedRequestParams::default()),
             extensions: Default::default(),
         }),
         NumberOrString::Number(1),
@@ -840,29 +831,23 @@ fn format_run_result_human_skips_empty_coverage_failures() {
 
 #[test]
 fn format_run_result_human_reports_uncallable_traces() {
-    let invocation = ToolInvocation {
-        name: "alpha".into(),
-        arguments: Some(
-            serde_json::json!({ "value": 1 })
-                .as_object()
-                .cloned()
-                .unwrap(),
-        ),
-    };
+    let invocation = ToolInvocation::new("alpha").with_arguments(
+        serde_json::json!({ "value": 1 })
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
     let call = UncallableToolCall {
         input: invocation,
-        output: Some(CallToolResult::success(vec![Content::text("ok")])),
+        output: Some(CallToolResult::success(vec![ContentBlock::text("ok")])),
         error: None,
         timestamp: "2024-01-01T00:00:00Z".to_string(),
     };
-    let error_invocation = ToolInvocation {
-        name: "gamma".into(),
-        arguments: None,
-    };
+    let error_invocation = ToolInvocation::new("gamma");
     let error_call = UncallableToolCall {
         input: error_invocation,
         output: None,
-        error: Some(CallToolResult::error(vec![Content::text("boom")])),
+        error: Some(CallToolResult::error(vec![ContentBlock::text("boom")])),
         timestamp: "2024-01-02T00:00:00Z".to_string(),
     };
     let mut uncallable_traces = BTreeMap::new();
@@ -901,10 +886,7 @@ fn format_run_result_human_reports_uncallable_traces() {
 
 #[test]
 fn format_run_result_human_reports_empty_uncallable_arguments() {
-    let invocation = ToolInvocation {
-        name: "alpha".into(),
-        arguments: None,
-    };
+    let invocation = ToolInvocation::new("alpha");
     let call = UncallableToolCall {
         input: invocation,
         output: None,
@@ -1001,18 +983,15 @@ fn format_run_result_human_reports_warning_without_tool() {
 
 #[test]
 fn format_run_result_human_includes_trace() {
-    let invocation = ToolInvocation {
-        name: "demo".into(),
-        arguments: Some(
-            serde_json::json!({ "value": 1 })
-                .as_object()
-                .cloned()
-                .unwrap(),
-        ),
-    };
+    let invocation = ToolInvocation::new("demo").with_arguments(
+        serde_json::json!({ "value": 1 })
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
     let trace = vec![TraceEntry::tool_call_with_response(
         invocation,
-        CallToolResult::error(vec![Content::text("boom")]),
+        CallToolResult::error(vec![ContentBlock::text("boom")]),
     )];
     let result = RunResult {
         outcome: RunOutcome::Failure(RunFailure::new("failed")),
@@ -1055,10 +1034,7 @@ fn format_run_result_human_skips_empty_coverage_warnings() {
 fn trace_file_sink_writes_header_and_records_trace() {
     let path = temp_path("trace-all.jsonl");
     let sink = TraceFileSink::new(path.to_str().expect("path")).expect("trace sink");
-    let invocation = ToolInvocation {
-        name: "demo".into(),
-        arguments: None,
-    };
+    let invocation = ToolInvocation::new("demo");
     let trace = vec![TraceEntry::tool_call(invocation)];
     sink.record(3, &trace);
 
@@ -1089,10 +1065,7 @@ fn trace_file_sink_record_ignores_serialize_error() {
         write_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         serialize: fail,
     };
-    let invocation = ToolInvocation {
-        name: "demo".into(),
-        arguments: None,
-    };
+    let invocation = ToolInvocation::new("demo");
     let trace = vec![TraceEntry::tool_call(invocation)];
     sink.record(1, &trace);
     // The first failure sets `write_failed` and prints a warning; the second failure should
@@ -1125,10 +1098,7 @@ fn trace_file_sink_record_ignores_write_error() {
         serialize: serde_json::to_string
             as fn(&serde_json::Value) -> Result<String, serde_json::Error>,
     };
-    let invocation = ToolInvocation {
-        name: "demo".into(),
-        arguments: None,
-    };
+    let invocation = ToolInvocation::new("demo");
     let trace = vec![TraceEntry::tool_call(invocation)];
     sink.record(1, &trace);
 }
@@ -1165,10 +1135,7 @@ fn trace_file_sink_record_ignores_poisoned_lock() {
         serialize: serde_json::to_string
             as fn(&serde_json::Value) -> Result<String, serde_json::Error>,
     };
-    let invocation = ToolInvocation {
-        name: "demo".into(),
-        arguments: None,
-    };
+    let invocation = ToolInvocation::new("demo");
     let trace = vec![TraceEntry::tool_call(invocation)];
     sink.record(1, &trace);
     let _ = fs::remove_file(path);

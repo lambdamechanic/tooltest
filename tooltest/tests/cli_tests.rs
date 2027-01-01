@@ -1,4 +1,4 @@
-use chrono::DateTime;
+use jiff::Timestamp;
 use std::env;
 use std::fs;
 use std::process::{Command, Output, Stdio};
@@ -470,7 +470,10 @@ fn stdio_command_parses_uncallable_trace_timestamps() {
     let calls = coverage.uncallable_traces.get("echo").expect("echo traces");
     assert_eq!(calls.len(), 2, "calls: {calls:?}");
     for call in calls {
-        let _ = DateTime::parse_from_rfc3339(&call.timestamp).expect("timestamp RFC3339");
+        let _ = call
+            .timestamp
+            .parse::<Timestamp>()
+            .expect("timestamp RFC3339");
     }
 }
 

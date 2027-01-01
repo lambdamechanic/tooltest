@@ -1,10 +1,9 @@
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    AnnotateAble, CallToolRequestParam, CallToolResult, GetPromptRequestParam, GetPromptResult,
-    JsonObject, ListPromptsResult, ListResourcesResult, ListToolsResult, PaginatedRequestParam,
-    Prompt, PromptMessage, PromptMessageContent, PromptMessageRole, RawResource,
-    ReadResourceRequestParam, ReadResourceResult, Resource, ResourceContents, Tool,
+    CallToolRequestParams, GetPromptRequestParams, GetPromptResult, JsonObject, ListPromptsResult,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, Prompt, PromptMessage,
+    ReadResourceRequestParams, ReadResourceResult, Resource, ResourceContents, Role, Tool,
 };
 use rmcp::transport::stdio;
 use rmcp::{ErrorData, RoleServer, ServiceExt};
@@ -68,7 +67,7 @@ impl McpServer {
 impl ServerHandler for McpServer {
     fn list_tools(
         &self,
-        _request: Option<PaginatedRequestParam>,
+        _request: Option<PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListToolsResult, rmcp::ErrorData>> + Send + '_
     {
@@ -80,10 +79,11 @@ impl ServerHandler for McpServer {
 
     fn call_tool(
         &self,
-        request: CallToolRequestParam,
+        request: CallToolRequestParams,
         _context: rmcp::service::RequestContext<RoleServer>,
-    ) -> impl std::future::Future<Output = Result<CallToolResult, rmcp::ErrorData>> + Send + '_
-    {
+    ) -> impl std::future::Future<Output = Result<rmcp::model::CallToolResponse, rmcp::ErrorData>>
+           + Send
+           + '_ {
         let name = request.name;
         let arguments = request.arguments;
         async move {
@@ -94,13 +94,15 @@ impl ServerHandler for McpServer {
                 ));
             }
             let input = parse_tooltest_input(arguments)?;
-            worker::run_tooltest_call(worker::tooltest_worker().await, input).await
+            worker::run_tooltest_call(worker::tooltest_worker().await, input)
+                .await
+                .map(Into::into)
         }
     }
 
     fn list_prompts(
         &self,
-        _request: Option<PaginatedRequestParam>,
+        _request: Option<PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListPromptsResult, rmcp::ErrorData>> + Send + '_
     {
@@ -112,13 +114,14 @@ impl ServerHandler for McpServer {
 
     fn get_prompt(
         &self,
-        request: GetPromptRequestParam,
+        request: GetPromptRequestParams,
         _context: rmcp::service::RequestContext<RoleServer>,
-    ) -> impl std::future::Future<Output = Result<GetPromptResult, rmcp::ErrorData>> + Send + '_
-    {
+    ) -> impl std::future::Future<Output = Result<rmcp::model::GetPromptResponse, rmcp::ErrorData>>
+           + Send
+           + '_ {
         let name = request.name;
         std::future::ready(if name == TOOLTEST_FIX_LOOP_PROMPT_NAME {
-            Ok(fix_loop_prompt_result())
+            Ok(fix_loop_prompt_result().into())
         } else {
             Err(prompt_not_found_error(&name))
         })
@@ -126,7 +129,7 @@ impl ServerHandler for McpServer {
 
     fn list_resources(
         &self,
-        _request: Option<PaginatedRequestParam>,
+        _request: Option<PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListResourcesResult, rmcp::ErrorData>> + Send + '_
     {
@@ -138,15 +141,14 @@ impl ServerHandler for McpServer {
 
     fn read_resource(
         &self,
-        request: ReadResourceRequestParam,
+        request: ReadResourceRequestParams,
         _context: rmcp::service::RequestContext<RoleServer>,
-    ) -> impl std::future::Future<Output = Result<ReadResourceResult, rmcp::ErrorData>> + Send + '_
-    {
+    ) -> impl std::future::Future<Output = Result<rmcp::model::ReadResourceResponse, rmcp::ErrorData>>
+           + Send
+           + '_ {
         let uri = request.uri;
         std::future::ready(if uri == TOOLTEST_FIX_LOOP_RESOURCE_URI {
-            Ok(ReadResourceResult {
-                contents: vec![fix_loop_resource_contents()],
-            })
+            Ok(ReadResourceResult::new(vec![fix_loop_resource_contents()]).into())
         } else {
             Err(ErrorData::resource_not_found(
                 format!("resource '{uri}' not found"),
@@ -159,19 +161,14 @@ impl ServerHandler for McpServer {
 fn tooltest_tool() -> Tool {
     // Workaround: rmcp's schema_for_type generates `nullable` keywords which are not
     // valid in JSON Schema 2020-12. Strip them before returning the schema.
-    // See: https://github.com/anthropics/anthropic-sdk-rust/issues/XXX
     let mut output_schema = (*schema_for_type::<tooltest_core::RunResult>()).clone();
     schema::strip_nullable_from_object(&mut output_schema);
-    Tool {
-        name: TOOLTEST_TOOL_NAME.into(),
-        title: None,
-        description: Some(TOOLTEST_TOOL_DESCRIPTION.into()),
-        input_schema: schema::tooltest_input_schema(),
-        output_schema: Some(Arc::new(output_schema)),
-        annotations: None,
-        icons: None,
-        meta: None,
-    }
+    Tool::new_with_raw(
+        TOOLTEST_TOOL_NAME,
+        Some(TOOLTEST_TOOL_DESCRIPTION.into()),
+        schema::tooltest_input_schema(),
+    )
+    .with_raw_output_schema(Arc::new(output_schema))
 }
 
 fn fix_loop_prompt() -> Prompt {
@@ -183,15 +180,11 @@ fn fix_loop_prompt() -> Prompt {
 }
 
 fn fix_loop_prompt_result() -> GetPromptResult {
-    GetPromptResult {
-        description: Some(TOOLTEST_FIX_LOOP_PROMPT_DESCRIPTION.to_string()),
-        messages: vec![PromptMessage {
-            role: PromptMessageRole::User,
-            content: PromptMessageContent::Text {
-                text: TOOLTEST_FIX_LOOP_PROMPT_MCP.to_string(),
-            },
-        }],
-    }
+    GetPromptResult::new(vec![PromptMessage::new_text(
+        Role::User,
+        TOOLTEST_FIX_LOOP_PROMPT_MCP,
+    )])
+    .with_description(TOOLTEST_FIX_LOOP_PROMPT_DESCRIPTION)
 }
 
 fn prompt_not_found_error(name: &str) -> ErrorData {
@@ -202,17 +195,12 @@ fn prompt_not_found_error(name: &str) -> ErrorData {
 }
 
 fn fix_loop_resource() -> Resource {
-    RawResource {
-        uri: TOOLTEST_FIX_LOOP_RESOURCE_URI.to_string(),
-        name: TOOLTEST_FIX_LOOP_RESOURCE_NAME.to_string(),
-        title: None,
-        description: Some(TOOLTEST_FIX_LOOP_RESOURCE_DESCRIPTION.to_string()),
-        mime_type: Some("text/plain".to_string()),
-        size: None,
-        icons: None,
-        meta: None,
-    }
-    .no_annotation()
+    Resource::new(
+        TOOLTEST_FIX_LOOP_RESOURCE_URI,
+        TOOLTEST_FIX_LOOP_RESOURCE_NAME,
+    )
+    .with_description(TOOLTEST_FIX_LOOP_RESOURCE_DESCRIPTION)
+    .with_mime_type("text/plain")
 }
 
 fn fix_loop_resource_contents() -> ResourceContents {

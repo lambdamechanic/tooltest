@@ -9,7 +9,7 @@ license = "MIT"
 repository = "https://github.com/lambdamechanic/tooltest"
 
 [workspace.dependencies]
-rmcp = "0.12"
+rmcp = { version = "3.17.1", default-features = false, features = ["base64", "server", "macros"] }
 
 [workspace.metadata.llvm-cov]
 ignore-filename-regex = "stdio_test_server\\.rs|tooltest_test_server\\.rs"

@@ -7,16 +7,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 fn tool_with_schema(name: &str, schema: JsonValue) -> PreparedTool {
-    PreparedTool::new(Tool {
-        name: name.to_string().into(),
-        title: None,
-        description: None,
-        input_schema: Arc::new(schema.as_object().cloned().expect("schema object")),
-        output_schema: None,
-        annotations: None,
-        icons: None,
-        meta: None,
-    })
+    PreparedTool::new(Tool::new_with_raw(
+        name.to_string(),
+        None,
+        Arc::new(schema.as_object().cloned().expect("schema object")),
+    ))
 }
 
 fn draw_with_seed<T: Send + 'static>(
@@ -536,11 +531,10 @@ fn validate_schema_value_reports_regex_compilation_and_missing_pattern_errors() 
             validation: Regex::new(pattern),
         },
     );
-    let tool = Tool {
-        name: "echo".to_string().into(),
-        title: None,
-        description: None,
-        input_schema: Arc::new(
+    let tool = Tool::new_with_raw(
+        "echo".to_string(),
+        None,
+        Arc::new(
             json!({
                 "type": "object",
                 "properties": { "text": schema }
@@ -549,11 +543,7 @@ fn validate_schema_value_reports_regex_compilation_and_missing_pattern_errors() 
             .cloned()
             .expect("input schema"),
         ),
-        output_schema: None,
-        annotations: None,
-        icons: None,
-        meta: None,
-    };
+    );
     let prepared = PreparedTool {
         tool: tool.clone(),
         patterns: SchemaRegexIndex { patterns },

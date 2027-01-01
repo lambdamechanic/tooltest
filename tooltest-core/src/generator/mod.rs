@@ -193,10 +193,7 @@ pub(crate) fn draw_invocation(
         let idx = draw_index(tc, tools.len());
         let tool = &tools[idx];
         let arguments = draw_input_object(tc, tool)?;
-        return Ok(ToolInvocation {
-            name: tool.name.clone(),
-            arguments: Some(arguments),
-        });
+        return Ok(ToolInvocation::new(tool.name.clone()).with_arguments(arguments));
     };
 
     let max_attempts = 64.max(tools.len() * 4);
@@ -214,10 +211,7 @@ pub(crate) fn draw_invocation(
         let input = JsonValue::Object(arguments.clone());
         if predicate(tool.name.as_ref(), &input) {
             tc.stop_span(false);
-            return Ok(ToolInvocation {
-                name: tool.name.clone(),
-                arguments: Some(arguments),
-            });
+            return Ok(ToolInvocation::new(tool.name.clone()).with_arguments(arguments));
         }
         tc.stop_span(true);
     }
@@ -337,10 +331,7 @@ fn draw_from_callable_tools(
 
     Ok((
         *tool_index,
-        ToolInvocation {
-            name: tool.name.clone(),
-            arguments: Some(map),
-        },
+        ToolInvocation::new(tool.name.clone()).with_arguments(map),
     ))
 }
 

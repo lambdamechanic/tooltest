@@ -43,7 +43,8 @@ pub use lints::{
     DEFAULT_JSON_SCHEMA_DIALECT,
 };
 pub use rmcp::model::{
-    CallToolRequestParam, CallToolResult, ErrorCode, ErrorData, JsonObject, Tool,
+    CallToolRequestParams as CallToolRequestParam, CallToolResult, ErrorCode, ErrorData,
+    JsonObject, Tool,
 };
 pub use rmcp::service::{ClientInitializeError, ServiceError};
 pub use runner::{run_http, run_stdio, run_with_session, RunnerOptions};
@@ -592,7 +593,7 @@ pub enum TraceEntry {
         invocation: ToolInvocation,
         /// Optional response payload (omitted in compact traces).
         #[serde(skip_serializing_if = "Option::is_none")]
-        response: Option<CallToolResult>,
+        response: Option<Box<CallToolResult>>,
         /// Optional failure detail when a call fails.
         #[serde(skip_serializing_if = "Option::is_none")]
         failure_reason: Option<String>,
@@ -627,7 +628,7 @@ impl TraceEntry {
     pub fn tool_call_with_response(invocation: ToolInvocation, response: CallToolResult) -> Self {
         Self::ToolCall {
             invocation,
-            response: Some(response),
+            response: Some(Box::new(response)),
             failure_reason: None,
         }
     }
@@ -639,7 +640,7 @@ impl TraceEntry {
                 invocation,
                 response,
                 ..
-            } => Some((invocation, response.as_ref())),
+            } => Some((invocation, response.as_deref())),
             TraceEntry::ListTools { .. } => None,
         }
     }

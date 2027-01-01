@@ -9,7 +9,7 @@ use rmcp::handler::server::{
     router::tool::ToolRouter,
     wrapper::{Json, Parameters},
 };
-use rmcp::model::{CallToolResult, Content, ErrorData};
+use rmcp::model::{CallToolResult, ContentBlock, ErrorData};
 use rmcp::transport::{
     streamable_http_server::session::local::LocalSessionManager, StreamableHttpServerConfig,
     StreamableHttpService,
@@ -139,7 +139,7 @@ async fn run_with_session_enforces_min_sequence_len_with_coverage_lint_when_all_
         }),
         None,
     );
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -172,7 +172,7 @@ async fn run_with_session_enforces_min_sequence_len_with_coverage_lint_when_all_
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_executes_pre_run_hook_per_case() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -214,7 +214,7 @@ fn runner_options_rejects_inverted_sequence_len() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_reports_pre_run_hook_failure_details() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -250,7 +250,7 @@ async fn run_with_session_reports_pre_run_hook_failure_details() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_reports_pre_run_hook_start_error() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -280,7 +280,7 @@ async fn run_with_session_reports_pre_run_hook_start_error() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_reports_pre_run_hook_failure_after_prepare() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -311,7 +311,7 @@ async fn run_with_session_reports_pre_run_hook_failure_after_prepare() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_reports_pre_run_hook_signal_exit() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -338,7 +338,7 @@ async fn run_with_session_reports_pre_run_hook_signal_exit() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_one_case_without_pre_run_hook_succeeds() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -414,7 +414,7 @@ async fn run_with_session_accepts_json_dsl_assertions() {
 #[tokio::test(flavor = "current_thread")]
 async fn run_with_session_rejects_current_thread_runtime() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -453,7 +453,7 @@ async fn run_with_session_supports_state_machine_generator() {
         }),
         None,
     );
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -488,7 +488,7 @@ async fn run_with_session_generates_all_enum_values() {
         }),
         None,
     );
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -547,7 +547,7 @@ async fn run_with_session_emits_uncallable_tool_warning() {
         }),
         None,
     );
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -593,7 +593,7 @@ async fn run_with_session_honors_coverage_allowlist_and_blocklist() {
         }),
         None,
     );
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new_with_tools(vec![alpha, beta], response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -622,7 +622,7 @@ async fn run_with_session_honors_coverage_allowlist_and_blocklist() {
 async fn run_with_session_executes_allowlist_and_blocklist_filters() {
     let alpha = tool_with_schemas("alpha", json!({ "type": "object" }), None);
     let beta = tool_with_schemas("beta", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new_with_tools(vec![alpha, beta], response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -647,7 +647,7 @@ async fn run_with_session_executes_allowlist_and_blocklist_filters() {
 async fn run_with_session_defaults_to_percent_called_rule() {
     let alpha = tool_with_schemas("alpha", json!({ "type": "object" }), None);
     let beta = tool_with_schemas("beta", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new_with_tools(vec![alpha, beta], response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -683,7 +683,7 @@ async fn run_with_session_fails_on_coverage_validation_rule() {
         }),
         None,
     );
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -724,7 +724,7 @@ async fn run_with_session_coverage_failure_includes_corpus_dump() {
         }),
         None,
     );
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -802,7 +802,7 @@ async fn run_with_session_percent_called_excludes_uncallable_tools() {
         }),
         None,
     );
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new_with_tools(vec![callable, uncallable], response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -836,7 +836,7 @@ async fn run_with_session_allows_error_responses_and_excludes_from_coverage_by_d
         }),
         None,
     );
-    let response = CallToolResult::error(vec![Content::text("boom")]);
+    let response = CallToolResult::error(vec![ContentBlock::text("boom")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -860,7 +860,7 @@ async fn run_with_session_allows_error_responses_and_excludes_from_coverage_by_d
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_reports_session_error() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response).with_call_tool_error(ErrorData::new(
         ErrorCode::INTERNAL_ERROR,
         "call failed",
@@ -886,7 +886,7 @@ async fn run_with_session_reports_session_error() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_reports_list_tools_error() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response).with_list_tools_error(ErrorData::new(
         ErrorCode::INTERNAL_ERROR,
         "list failed",
@@ -914,7 +914,7 @@ async fn run_with_session_reports_list_tools_error() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_reports_invalid_tool_schema() {
     let tool = tool_with_schemas("bad", json!({ "type": "string" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -935,7 +935,7 @@ async fn run_with_session_reports_invalid_input_schema() {
         json!({ "type": "object", "properties": { "bad": { "type": 5 } } }),
         None,
     );
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -962,7 +962,7 @@ async fn run_with_session_reports_invalid_output_schema() {
             "properties": { "status": 5 }
         })),
     );
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -986,7 +986,7 @@ async fn run_with_session_skips_uncompilable_output_schema() {
             "properties": { "status": { "type": "string", "pattern": "(" } }
         })),
     );
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -1002,7 +1002,7 @@ async fn run_with_session_skips_uncompilable_output_schema() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_reports_no_eligible_tools() {
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new_with_tools(Vec::new(), response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -1019,7 +1019,7 @@ async fn run_with_session_reports_no_eligible_tools() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_reports_tool_error_response_when_forbidden() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::error(vec![Content::text("boom")]);
+    let response = CallToolResult::error(vec![ContentBlock::text("boom")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
     let config = RunConfig::new().with_in_band_error_forbidden(true);
@@ -1038,7 +1038,7 @@ async fn run_with_session_reports_tool_error_response_when_forbidden() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_reports_call_tool_error() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response).with_call_tool_error(ErrorData::new(
         ErrorCode::INTERNAL_ERROR,
         "call failed",
@@ -1070,7 +1070,7 @@ async fn run_with_session_reports_call_tool_error() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_succeeds_with_default_assertions() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -1087,7 +1087,7 @@ async fn run_with_session_succeeds_with_default_assertions() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_reports_response_assertion_failure() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -1116,7 +1116,7 @@ async fn run_with_session_reports_response_assertion_failure() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_session_reports_sequence_assertion_failure() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let response = CallToolResult::success(vec![Content::text("ok")]);
+    let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     let transport = RunnerTransport::new(tool, response);
     let driver = connect_runner_transport(transport).await.expect("connect");
 
@@ -1143,11 +1143,7 @@ async fn run_with_session_reports_sequence_assertion_failure() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_http_succeeds_with_streamable_server() {
-    let http_config = StreamableHttpServerConfig {
-        stateful_mode: true,
-        sse_keep_alive: None,
-        ..Default::default()
-    };
+    let http_config = StreamableHttpServerConfig::default().with_sse_keep_alive(None);
     let service: StreamableHttpService<HttpTestServer, LocalSessionManager> =
         StreamableHttpService::new(
             || Ok(HttpTestServer::new()),

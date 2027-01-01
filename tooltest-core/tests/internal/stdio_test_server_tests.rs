@@ -1,10 +1,10 @@
 use super::*;
 use rmcp::model::{
-    CallToolRequestParam, ClientNotification, ErrorData, InitializeRequest, InitializeRequestParam,
-    InitializedNotification, JsonRpcNotification, JsonRpcResponse, JsonRpcVersion2_0,
-    ListPromptsRequest, ListToolsRequest, NumberOrString, PaginatedRequestParam, Request,
-    ServerJsonRpcMessage, ServerNotification, ServerRequest, ServerResult,
-    ToolListChangedNotification,
+    CallToolRequestParams, ClientNotification, ErrorData, InitializeRequest,
+    InitializeRequestParams, InitializedNotification, JsonRpcNotification, JsonRpcResponse,
+    JsonRpcVersion2_0, ListPromptsRequest, ListToolsRequest, NumberOrString,
+    PaginatedRequestParams, Request, ServerJsonRpcMessage, ServerNotification, ServerRequest,
+    ServerResult, ToolListChangedNotification,
 };
 use std::io::Write;
 
@@ -51,7 +51,7 @@ fn run_server_ignores_unhandled_message() {
     let request = ClientJsonRpcMessage::request(
         ClientRequest::ListPromptsRequest(ListPromptsRequest {
             method: Default::default(),
-            params: Some(PaginatedRequestParam { cursor: None }),
+            params: Some(PaginatedRequestParams::default()),
             extensions: Default::default(),
         }),
         NumberOrString::Number(1),
@@ -68,7 +68,7 @@ fn handle_message_ignores_unhandled_request() {
     let request = ClientJsonRpcMessage::request(
         ClientRequest::ListPromptsRequest(ListPromptsRequest {
             method: Default::default(),
-            params: Some(PaginatedRequestParam { cursor: None }),
+            params: Some(PaginatedRequestParams::default()),
             extensions: Default::default(),
         }),
         NumberOrString::Number(1),
@@ -79,10 +79,7 @@ fn handle_message_ignores_unhandled_request() {
 #[test]
 fn handle_message_handles_tool_call() {
     let request = ClientJsonRpcMessage::request(
-        ClientRequest::CallToolRequest(Request::new(CallToolRequestParam {
-            name: "echo".into(),
-            arguments: None,
-        })),
+        ClientRequest::CallToolRequest(Request::new(CallToolRequestParams::new("echo"))),
         NumberOrString::Number(3),
     );
     let response = handle_message(request).expect("response");
@@ -93,7 +90,9 @@ fn handle_message_handles_tool_call() {
 #[test]
 fn handle_message_handles_initialize() {
     let request = ClientJsonRpcMessage::request(
-        ClientRequest::InitializeRequest(InitializeRequest::new(InitializeRequestParam::default())),
+        ClientRequest::InitializeRequest(
+            InitializeRequest::new(InitializeRequestParams::default()),
+        ),
         NumberOrString::Number(1),
     );
     let response = std::hint::black_box(handle_message(request).expect("response"));
@@ -105,7 +104,7 @@ fn handle_message_handles_initialize() {
 fn unwrap_call_tool_result_panics_on_error_response() {
     let message = ServerJsonRpcMessage::error(
         ErrorData::internal_error("boom", None),
-        NumberOrString::Number(9),
+        Some(NumberOrString::Number(9)),
     );
     let _ = unwrap_call_tool_result(message);
 }
@@ -151,7 +150,7 @@ fn handle_message_ignores_notifications() {
 fn handle_message_ignores_error() {
     let error = ClientJsonRpcMessage::error(
         ErrorData::internal_error("boom", None),
-        NumberOrString::Number(9),
+        Some(NumberOrString::Number(9)),
     );
     assert!(handle_message(error).is_none());
 }
@@ -186,7 +185,7 @@ fn run_server_emits_responses() {
     let unhandled = ClientJsonRpcMessage::request(
         ClientRequest::ListPromptsRequest(ListPromptsRequest {
             method: Default::default(),
-            params: Some(PaginatedRequestParam { cursor: None }),
+            params: Some(PaginatedRequestParams::default()),
             extensions: Default::default(),
         }),
         NumberOrString::Number(1),
@@ -194,7 +193,7 @@ fn run_server_emits_responses() {
     let list_tools = ClientJsonRpcMessage::request(
         ClientRequest::ListToolsRequest(ListToolsRequest {
             method: Default::default(),
-            params: Some(PaginatedRequestParam { cursor: None }),
+            params: Some(PaginatedRequestParams::default()),
             extensions: Default::default(),
         }),
         NumberOrString::Number(2),

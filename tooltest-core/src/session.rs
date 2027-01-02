@@ -139,10 +139,17 @@ impl SessionDriver {
         self.client().call_tool(invocation).await
     }
 
-    /// Lists all tools available from the MCP session.
+    /// Lists all tools, failing rather than returning a partial list after 1,024 pages.
     pub async fn list_tools(&self) -> Result<Vec<Tool>, SessionError> {
         log_io_message("list_tools request");
-        let tools = self.service.peer().list_all_tools().await?;
+        // Allow large catalogs even at one tool per page, but bound runaway cursors.
+        const MAX_TOOL_PAGES: usize = 1024;
+        let tools = self
+            .service
+            .peer()
+            .list_all_tools_with_max_pages(MAX_TOOL_PAGES)
+            .await?
+            .items;
         log_io("list_tools response", &tools);
         Ok(tools)
     }

@@ -18,6 +18,7 @@ struct TestTransport {
     requests: Arc<Mutex<Vec<ClientJsonRpcMessage>>>,
     responses: Arc<AsyncMutex<mpsc::UnboundedReceiver<ServerJsonRpcMessage>>>,
     response_tx: mpsc::UnboundedSender<ServerJsonRpcMessage>,
+    tool_pages: usize,
     fail_initialize: bool,
     initialize: InitializeResult,
 }
@@ -29,6 +30,7 @@ impl TestTransport {
             requests: Arc::new(Mutex::new(Vec::new())),
             responses: Arc::new(AsyncMutex::new(response_rx)),
             response_tx,
+            tool_pages: 1,
             fail_initialize: false,
             initialize: InitializeResult::default(),
         }
@@ -62,6 +64,22 @@ impl Transport<rmcp::service::RoleClient> for TestTransport {
                         return std::future::ready(Err(TransportError("connect")));
                     }
                     Some(init_response(request.id.clone(), self.initialize.clone()))
+                }
+                ClientRequest::ListToolsRequest(list) => {
+                    let page = list
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.cursor.as_ref())
+                        .map_or(1, |cursor| cursor.parse::<usize>().unwrap());
+                    let mut result = rmcp::model::ListToolsResult::with_all_items(vec![
+                        tooltest_test_support::stub_tool(&format!("tool_{page}")),
+                    ]);
+                    result.next_cursor = (page < self.tool_pages).then(|| (page + 1).to_string());
+                    Some(ServerJsonRpcMessage::Response(JsonRpcResponse {
+                        jsonrpc: JsonRpcVersion2_0,
+                        id: request.id.clone(),
+                        result: ServerResult::ListToolsResult(result),
+                    }))
                 }
                 ClientRequest::CallToolRequest(_) => Some(call_tool_response(request.id.clone())),
                 _ => None,
@@ -197,6 +215,35 @@ async fn connect_sends_initialize_and_initialized() {
     ));
     assert!(matches!(requests[2], JsonRpcMessage::Request(_)));
     assert_eq!(response.is_error, Some(false));
+}
+
+#[tokio::test]
+async fn tool_listing_follows_cursors_beyond_the_sdk_default() {
+    let mut transport = TestTransport::new();
+    transport.tool_pages = 1024;
+    let driver = SessionDriver::connect_with_transport(transport)
+        .await
+        .unwrap();
+    let tools = driver.list_tools().await.unwrap();
+    assert_eq!(tools.len(), 1024);
+    assert_eq!(tools[64].name, "tool_65");
+    assert_eq!(tools.last().unwrap().name, "tool_1024");
+}
+
+#[tokio::test]
+async fn tool_listing_rejects_excess_pages_instead_of_truncating() {
+    let mut transport = TestTransport::new();
+    transport.tool_pages = 1025;
+    let driver = SessionDriver::connect_with_transport(transport)
+        .await
+        .unwrap();
+    let Err(SessionError::Service(error)) = driver.list_tools().await else {
+        panic!("expected pagination error");
+    };
+    assert!(matches!(
+        *error,
+        ServiceError::ListPaginationExceeded { max_pages: 1024 }
+    ));
 }
 
 #[tokio::test]

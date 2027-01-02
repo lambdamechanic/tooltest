@@ -76,7 +76,9 @@ impl SessionClient {
         invocation: ToolInvocation,
     ) -> Result<rmcp::model::CallToolResult, SessionError> {
         log_io("call_tool request", &invocation);
-        let response = self.peer.call_tool(invocation).await?;
+        let mut request = rmcp::model::CallToolRequestParams::new(invocation.name);
+        request.arguments = invocation.arguments;
+        let response = self.peer.call_tool(request).await?;
         log_io("call_tool response", &response);
         Ok(response)
     }

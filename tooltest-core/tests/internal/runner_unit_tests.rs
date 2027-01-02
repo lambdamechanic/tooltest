@@ -94,10 +94,9 @@ fn outcome_is_success(outcome: &RunOutcome) -> bool {
 
 fn trace_entry_with(name: &str, args: Option<JsonValue>, response: CallToolResult) -> TraceEntry {
     TraceEntry::tool_call_with_response(
-        {
-            let mut invocation = ToolInvocation::new(name.to_string());
-            invocation.arguments = args.and_then(|value| value.as_object().cloned());
-            invocation
+        ToolInvocation {
+            name: name.to_string().into(),
+            arguments: args.and_then(|value| value.as_object().cloned()),
         },
         response,
     )
@@ -526,7 +525,10 @@ fn apply_response_assertions_skips_non_response_rules() {
 
 #[test]
 fn attach_response_updates_last_tool_call() {
-    let invocation = ToolInvocation::new("echo".to_string()).with_arguments(JsonObject::new());
+    let invocation = ToolInvocation {
+        name: "echo".to_string().into(),
+        arguments: Some(JsonObject::new()),
+    };
     let mut trace = vec![TraceEntry::tool_call(invocation)];
     let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     attach_response(&mut trace, response.clone());
@@ -540,13 +542,19 @@ fn attach_response_ignores_non_tool_call() {
     let response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     attach_response(&mut trace, response);
     assert!(is_list_tools(&trace[0]));
-    let invocation = ToolInvocation::new("echo".to_string());
+    let invocation = ToolInvocation {
+        name: "echo".to_string().into(),
+        arguments: None,
+    };
     assert!(!is_list_tools(&TraceEntry::tool_call(invocation)));
 }
 
 #[test]
 fn attach_failure_reason_updates_last_tool_call() {
-    let invocation = ToolInvocation::new("echo".to_string()).with_arguments(JsonObject::new());
+    let invocation = ToolInvocation {
+        name: "echo".to_string().into(),
+        arguments: Some(JsonObject::new()),
+    };
     let mut trace = vec![TraceEntry::tool_call(invocation)];
     attach_failure_reason(&mut trace, "failure".to_string());
     assert!(matches!(
@@ -563,7 +571,10 @@ fn attach_failure_reason_ignores_non_tool_call() {
     let mut trace = vec![TraceEntry::list_tools()];
     attach_failure_reason(&mut trace, "failure".to_string());
     assert!(is_list_tools(&trace[0]));
-    let invocation = ToolInvocation::new("echo".to_string());
+    let invocation = ToolInvocation {
+        name: "echo".to_string().into(),
+        arguments: None,
+    };
     assert!(!is_list_tools(&TraceEntry::tool_call(invocation)));
 }
 
@@ -1676,7 +1687,10 @@ fn lint_helpers_cover_defaults_and_suite_metadata() {
     assert!(noop
         .check_response(&crate::ResponseLintContext {
             tool: &stub_tool("noop"),
-            invocation: &ToolInvocation::new("noop".to_string()),
+            invocation: &ToolInvocation {
+                name: "noop".to_string().into(),
+                arguments: None,
+            },
             response: &CallToolResult::success(vec![]),
         })
         .is_empty());
@@ -1844,7 +1858,10 @@ fn no_crash_lint_allows_success_outcome() {
 #[test]
 fn max_structured_content_bytes_lint_allows_when_under_limit() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let invocation = ToolInvocation::new("echo".to_string());
+    let invocation = ToolInvocation {
+        name: "echo".to_string().into(),
+        arguments: None,
+    };
     let mut response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     response.structured_content = Some(json!({ "value": 1 }));
     response.is_error = None;
@@ -1871,7 +1888,10 @@ fn max_structured_content_bytes_lint_reports_when_structured_content_fails_to_se
     }
 
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let invocation = ToolInvocation::new("echo".to_string());
+    let invocation = ToolInvocation {
+        name: "echo".to_string().into(),
+        arguments: None,
+    };
     let mut response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     response.structured_content = Some(json!({ "value": 1 }));
     response.is_error = None;
@@ -2240,7 +2260,10 @@ fn json_schema_dialect_compat_lint_enforces_allowlist_and_defaults_missing_schem
 #[test]
 fn max_structured_content_bytes_lint_sizes_json_bytes_and_allows_missing() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let invocation = ToolInvocation::new("echo".to_string());
+    let invocation = ToolInvocation {
+        name: "echo".to_string().into(),
+        arguments: None,
+    };
     let structured = json!({ "text": "é" });
     let encoded = serde_json::to_vec(&structured).expect("encode structured");
     let lint = MaxStructuredContentBytesLint::new(
@@ -2279,7 +2302,10 @@ fn missing_structured_content_lint_triggers_when_schema_present() {
         json!({ "type": "object" }),
         Some(json!({ "type": "object" })),
     );
-    let invocation = ToolInvocation::new("echo".to_string());
+    let invocation = ToolInvocation {
+        name: "echo".to_string().into(),
+        arguments: None,
+    };
     let mut response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     response.structured_content = None;
     response.is_error = None;
@@ -2299,7 +2325,10 @@ fn missing_structured_content_lint_triggers_when_schema_present() {
 #[test]
 fn max_structured_content_bytes_lint_respects_severity() {
     let tool = tool_with_schemas("echo", json!({ "type": "object" }), None);
-    let invocation = ToolInvocation::new("echo".to_string());
+    let invocation = ToolInvocation {
+        name: "echo".to_string().into(),
+        arguments: None,
+    };
     let mut response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     response.structured_content = Some(json!({ "value": 1 }));
     response.is_error = None;
@@ -2345,7 +2374,10 @@ fn missing_structured_content_lint_respects_severity() {
         json!({ "type": "object" }),
         Some(json!({ "type": "object" })),
     );
-    let invocation = ToolInvocation::new("echo".to_string());
+    let invocation = ToolInvocation {
+        name: "echo".to_string().into(),
+        arguments: None,
+    };
     let mut response = CallToolResult::success(vec![ContentBlock::text("ok")]);
     response.structured_content = None;
     response.is_error = None;
@@ -3029,6 +3061,27 @@ fn json_schema_non_standard_keywords_reports_nullable_in_output() {
 }
 
 #[test]
+fn clean_output_does_not_mask_nullable_input() {
+    let tools = [tool_with_schemas(
+        "mixed",
+        json!({"type": "object", "properties": {"name": {"type": "string", "nullable": true}}}),
+        Some(json!({"type": "object", "properties": {"name": {"type": ["string", "null"]}}})),
+    )];
+    let lint = JsonSchemaNonStandardKeywordsLint::new(LintDefinition::new(
+        "json_schema_non_standard_keywords",
+        LintPhase::List,
+        LintLevel::Warning,
+    ));
+    let findings = lint.check_list(&crate::ListLintContext {
+        raw_tool_count: tools.len(),
+        protocol_version: None,
+        tools: &tools,
+    });
+    assert_eq!(findings.len(), 1);
+    assert!(findings[0].message.contains("input"));
+}
+
+#[test]
 fn json_schema_non_standard_keywords_reports_nullable_in_nested() {
     let tools = vec![tool_with_schemas(
         "nested-nullable",
@@ -3471,12 +3524,15 @@ fn coverage_tracker_truncates_uncallable_call_history() {
     let tools = prepare_tools(tools);
     let mut tracker = CoverageTracker::new(&tools, &config, 2);
     for index in 0..3 {
-        let invocation = ToolInvocation::new("echo").with_arguments(
-            serde_json::json!({ "idx": index })
-                .as_object()
-                .cloned()
-                .unwrap(),
-        );
+        let invocation = ToolInvocation {
+            name: "echo".into(),
+            arguments: Some(
+                serde_json::json!({ "idx": index })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            ),
+        };
         let response = CallToolResult::error(vec![ContentBlock::text("fail")]);
         tracker.record_call(&invocation, &response);
         tracker.record_failure("echo");
@@ -3516,12 +3572,15 @@ fn coverage_tracker_includes_empty_uncallable_trace_for_never_invoked_tool() {
     let config = StateMachineConfig::default();
     let tools = prepare_tools(tools);
     let mut tracker = CoverageTracker::new(&tools, &config, 1);
-    let invocation = ToolInvocation::new("alpha").with_arguments(
-        serde_json::json!({ "idx": 0 })
-            .as_object()
-            .cloned()
-            .unwrap(),
-    );
+    let invocation = ToolInvocation {
+        name: "alpha".into(),
+        arguments: Some(
+            serde_json::json!({ "idx": 0 })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        ),
+    };
     let response = CallToolResult::error(vec![ContentBlock::text("fail")]);
     tracker.record_call(&invocation, &response);
     tracker.record_failure("alpha");
@@ -3539,12 +3598,15 @@ fn coverage_tracker_merge_skips_empty_uncallable_calls() {
     let config = StateMachineConfig::default();
     let prepared_tools = prepare_tools(tools);
     let mut source = CoverageTracker::new(&prepared_tools, &config, 0);
-    let invocation = ToolInvocation::new("echo").with_arguments(
-        serde_json::json!({ "idx": 0 })
-            .as_object()
-            .cloned()
-            .unwrap(),
-    );
+    let invocation = ToolInvocation {
+        name: "echo".into(),
+        arguments: Some(
+            serde_json::json!({ "idx": 0 })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        ),
+    };
     let response = CallToolResult::error(vec![ContentBlock::text("fail")]);
     source.record_call(&invocation, &response);
     source.record_failure("echo");

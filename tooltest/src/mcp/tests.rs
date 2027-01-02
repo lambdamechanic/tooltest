@@ -399,11 +399,12 @@ fn tooltest_server_command_locked() -> String {
     #[cfg(not(windows))]
     let exe_name = "tooltest_test_server";
     let current = std::env::current_exe().expect("current exe");
-    let dir = current
-        .parent()
-        .and_then(|parent| parent.parent())
-        .expect("test binary directory");
-    let candidate = dir.join(exe_name);
+    // Cargo places test executables under deps/ or build/<crate>/<hash>/out/.
+    let candidate = current
+        .ancestors()
+        .find(|dir| dir.join(".cargo-lock").is_file())
+        .expect("Cargo profile directory")
+        .join(exe_name);
     std::fs::metadata(&candidate).expect("tooltest_test_server missing");
     candidate.to_string_lossy().to_string()
 }

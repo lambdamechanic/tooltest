@@ -19,6 +19,7 @@ struct TestTransport {
     responses: Arc<AsyncMutex<mpsc::UnboundedReceiver<ServerJsonRpcMessage>>>,
     response_tx: mpsc::UnboundedSender<ServerJsonRpcMessage>,
     fail_initialize: bool,
+    initialize: InitializeResult,
 }
 
 impl TestTransport {
@@ -29,6 +30,7 @@ impl TestTransport {
             responses: Arc::new(AsyncMutex::new(response_rx)),
             response_tx,
             fail_initialize: false,
+            initialize: InitializeResult::default(),
         }
     }
 
@@ -59,7 +61,7 @@ impl Transport<rmcp::service::RoleClient> for TestTransport {
                     if self.fail_initialize {
                         return std::future::ready(Err(TransportError("connect")));
                     }
-                    Some(init_response(request.id.clone()))
+                    Some(init_response(request.id.clone(), self.initialize.clone()))
                 }
                 ClientRequest::CallToolRequest(_) => Some(call_tool_response(request.id.clone())),
                 _ => None,
@@ -144,7 +146,10 @@ impl Transport<rmcp::service::RoleClient> for FailingCallTransport {
             if let JsonRpcMessage::Request(request) = &item {
                 match &request.request {
                     ClientRequest::InitializeRequest(_) => {
-                        let _ = response_tx.send(init_response(request.id.clone()));
+                        let _ = response_tx.send(init_response(
+                            request.id.clone(),
+                            InitializeResult::default(),
+                        ));
                         return Ok(());
                     }
                     ClientRequest::CallToolRequest(_) => {
@@ -178,10 +183,9 @@ async fn connect_sends_initialize_and_initialized() {
         .await
         .expect("connect");
 
-    let invocation = {
-        let mut invocation = ToolInvocation::new("echo");
-        invocation.arguments = json!({"value": "hello"}).as_object().cloned();
-        invocation
+    let invocation = ToolInvocation {
+        name: "echo".into(),
+        arguments: json!({"value": "hello"}).as_object().cloned(),
     };
     let response = driver.call_tool(invocation).await.expect("tool call");
 
@@ -193,6 +197,23 @@ async fn connect_sends_initialize_and_initialized() {
     ));
     assert!(matches!(requests[2], JsonRpcMessage::Request(_)));
     assert_eq!(response.is_error, Some(false));
+}
+
+#[tokio::test]
+async fn incompatible_protocol_fails_before_sending_tool_requests() {
+    let mut transport = TestTransport::new();
+    transport.initialize.protocol_version = serde_json::from_value(json!("unknown")).unwrap();
+    let requests = transport.request_log();
+    let Err(SessionError::Initialize(error)) =
+        SessionDriver::connect_with_transport(transport).await
+    else {
+        panic!("expected protocol negotiation failure");
+    };
+    assert!(matches!(
+        *error,
+        ClientInitializeError::NoCompatibleProtocolVersion { .. }
+    ));
+    assert_eq!(requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -217,15 +238,13 @@ async fn call_tool_sends_requests() {
         .expect("connect");
 
     let invocations = vec![
-        {
-            let mut invocation = ToolInvocation::new("one");
-            invocation.arguments = json!({"a": 1}).as_object().cloned();
-            invocation
+        ToolInvocation {
+            name: "one".into(),
+            arguments: json!({"a": 1}).as_object().cloned(),
         },
-        {
-            let mut invocation = ToolInvocation::new("two");
-            invocation.arguments = json!({"b": 2}).as_object().cloned();
-            invocation
+        ToolInvocation {
+            name: "two".into(),
+            arguments: json!({"b": 2}).as_object().cloned(),
         },
     ];
     for invocation in invocations {
@@ -246,10 +265,9 @@ async fn call_tool_reports_call_error() {
         .await
         .expect("connect");
 
-    let invocation = {
-        let mut invocation = ToolInvocation::new("fail");
-        invocation.arguments = json!({"a": 1}).as_object().cloned();
-        invocation
+    let invocation = ToolInvocation {
+        name: "fail".into(),
+        arguments: json!({"a": 1}).as_object().cloned(),
     };
     let result = driver.call_tool(invocation).await;
 
@@ -407,10 +425,10 @@ fn call_tool_response(id: rmcp::model::RequestId) -> ServerJsonRpcMessage {
     })
 }
 
-fn init_response(id: rmcp::model::RequestId) -> ServerJsonRpcMessage {
+fn init_response(id: rmcp::model::RequestId, result: InitializeResult) -> ServerJsonRpcMessage {
     ServerJsonRpcMessage::Response(JsonRpcResponse {
         jsonrpc: JsonRpcVersion2_0,
         id,
-        result: ServerResult::InitializeResult(InitializeResult::default()),
+        result: ServerResult::InitializeResult(result),
     })
 }

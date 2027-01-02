@@ -42,10 +42,7 @@ pub use lints::{
     MissingStructuredContentLint, NoCrashLint, OutputSchemaCompileLint,
     DEFAULT_JSON_SCHEMA_DIALECT,
 };
-pub use rmcp::model::{
-    CallToolRequestParams as CallToolRequestParam, CallToolResult, ErrorCode, ErrorData,
-    JsonObject, Tool,
-};
+pub use rmcp::model::{CallToolResult, ErrorCode, ErrorData, JsonObject, Tool};
 pub use rmcp::service::{ClientInitializeError, ServiceError};
 pub use runner::{run_http, run_stdio, run_with_session, RunnerOptions};
 pub use schema::{
@@ -574,6 +571,16 @@ impl fmt::Debug for RunConfig {
     }
 }
 
+/// Stable tool call parameters used by callers and serialized traces.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, JsonSchema)]
+pub struct CallToolRequestParam {
+    /// Name of the tool to invoke.
+    pub name: std::borrow::Cow<'static, str>,
+    /// Arguments supplied to the tool, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<JsonObject>,
+}
+
 /// A generated tool invocation.
 pub type ToolInvocation = CallToolRequestParam;
 
@@ -593,7 +600,7 @@ pub enum TraceEntry {
         invocation: ToolInvocation,
         /// Optional response payload (omitted in compact traces).
         #[serde(skip_serializing_if = "Option::is_none")]
-        response: Option<Box<CallToolResult>>,
+        response: Option<CallToolResult>,
         /// Optional failure detail when a call fails.
         #[serde(skip_serializing_if = "Option::is_none")]
         failure_reason: Option<String>,
@@ -628,7 +635,7 @@ impl TraceEntry {
     pub fn tool_call_with_response(invocation: ToolInvocation, response: CallToolResult) -> Self {
         Self::ToolCall {
             invocation,
-            response: Some(Box::new(response)),
+            response: Some(response),
             failure_reason: None,
         }
     }
@@ -640,7 +647,7 @@ impl TraceEntry {
                 invocation,
                 response,
                 ..
-            } => Some((invocation, response.as_deref())),
+            } => Some((invocation, response.as_ref())),
             TraceEntry::ListTools { .. } => None,
         }
     }

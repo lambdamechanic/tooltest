@@ -249,6 +249,10 @@ settings as the MCP server process.
 
 ## Lint configuration
 
+The MCP client must negotiate a supported protocol version before linting starts.
+An unknown or malformed `protocolVersion` fails initialization even when
+`mcp_schema_min_version` is disabled. That lint checks the age of a negotiated version.
+
 Tooltest loads lint configuration from `tooltest.toml`. It searches upward from the current working
 directory to the git root; if found, that config is used. Otherwise it falls back to
 `~/.config/tooltest.toml`, and if no file exists it uses the built-in defaults.

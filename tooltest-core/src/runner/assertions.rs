@@ -123,7 +123,7 @@ pub(super) fn apply_sequence_assertions(
 
 pub(super) fn attach_response(trace: &mut [TraceEntry], response: CallToolResult) {
     if let Some(TraceEntry::ToolCall { response: slot, .. }) = trace.last_mut() {
-        *slot = Some(Box::new(response));
+        *slot = Some(response);
     }
 }
 

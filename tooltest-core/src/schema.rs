@@ -2,8 +2,9 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::OnceLock;
 
+use crate::CallToolRequestParam;
 use jsonschema::{draft202012, Validator};
-use rmcp::model::{CallToolRequestParams, CallToolResult, ListToolsResult};
+use rmcp::model::{CallToolResult, ListToolsResult};
 use serde_json::Value as JsonValue;
 
 use crate::{SchemaConfig, SchemaVersion};
@@ -64,7 +65,7 @@ pub fn parse_list_tools(
 pub fn parse_call_tool_request(
     payload: JsonValue,
     config: &SchemaConfig,
-) -> Result<CallToolRequestParams, SchemaError> {
+) -> Result<CallToolRequestParam, SchemaError> {
     validate_call_tool_request(&payload, config)?;
     parse_call_tool_request_payload(payload)
 }
@@ -109,7 +110,7 @@ fn parse_list_tools_payload(payload: JsonValue) -> Result<ListToolsResult, Schem
 
 fn parse_call_tool_request_payload(
     payload: JsonValue,
-) -> Result<CallToolRequestParams, SchemaError> {
+) -> Result<CallToolRequestParam, SchemaError> {
     match serde_json::from_value(payload) {
         Ok(result) => Ok(result),
         Err(err) => Err(SchemaError::InvalidCallToolRequest(err.to_string())),

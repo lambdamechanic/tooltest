@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.4.3](https://github.com/lambdamechanic/tooltest/compare/tooltest-v0.4.2...tooltest-v0.4.3) - 2027-01-02
+
+### Other
+
+- Merge pull request #134 from lambdamechanic/fix/tooltest-ci-133
+
 ## [0.4.2](https://github.com/lambdamechanic/tooltest/compare/tooltest-v0.4.1...tooltest-v0.4.2) - 2026-02-16
 
 ### Other

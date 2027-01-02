@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 /// of JSON Schema 2020-12 (it's an OpenAPI 3.0 extension) and causes validation
 /// failures with strict schema validators like mcporter.
 ///
-/// TODO: Remove this workaround when rmcp fixes upstream:
+/// Upstream issue:
 /// <https://github.com/modelcontextprotocol/rust-sdk/issues/663>
 pub(crate) fn strip_nullable_from_object(obj: &mut JsonObject) {
     // Remove nullable if present

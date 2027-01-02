@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rmcp::model::{
-    CallToolResult, ClientJsonRpcMessage, ClientRequest, Content, InitializeResult, JsonRpcMessage,
-    JsonRpcResponse, JsonRpcVersion2_0, RequestId, ServerInfo, ServerJsonRpcMessage, ServerResult,
-    Tool,
+    CallToolResult, ClientJsonRpcMessage, ClientRequest, ContentBlock, InitializeResult,
+    JsonRpcMessage, JsonRpcResponse, JsonRpcVersion2_0, RequestId, ServerJsonRpcMessage,
+    ServerResult, Tool,
 };
 use serde_json::json;
 
@@ -236,63 +236,55 @@ pub fn tool_stub_with_name(name: &str) -> Tool {
             "required": ["status"]
         })
     };
-    Tool {
-        name: name.to_string().into(),
-        title: None,
-        description: None,
-        input_schema: Arc::new(
+    Tool::new_with_raw(
+        name.to_string(),
+        None,
+        Arc::new(
             input_schema
                 .as_object()
                 .cloned()
                 .expect("input schema object"),
         ),
-        output_schema: Some(Arc::new(
-            output_schema
-                .as_object()
-                .cloned()
-                .expect("output schema object"),
-        )),
-        annotations: None,
-        icons: None,
-        meta: None,
-    }
+    )
+    .with_raw_output_schema(Arc::new(
+        output_schema
+            .as_object()
+            .cloned()
+            .expect("output schema object"),
+    ))
 }
 
 pub fn invalid_tool_stub(name: &str) -> Tool {
     let input_schema = json!({
         "type": "string"
     });
-    Tool {
-        name: name.to_string().into(),
-        title: None,
-        description: None,
-        input_schema: Arc::new(
+    Tool::new_with_raw(
+        name.to_string(),
+        None,
+        Arc::new(
             input_schema
                 .as_object()
                 .cloned()
                 .expect("input schema object"),
         ),
-        output_schema: Some(Arc::new(
-            json!({
-                "type": "object",
-                "properties": {
-                    "status": { "type": "string", "const": "ok" }
-                },
-                "required": ["status"]
-            })
-            .as_object()
-            .cloned()
-            .expect("output schema object"),
-        )),
-        annotations: None,
-        icons: None,
-        meta: None,
-    }
+    )
+    .with_raw_output_schema(Arc::new(
+        json!({
+            "type": "object",
+            "properties": {
+                "status": { "type": "string", "const": "ok" }
+            },
+            "required": ["status"]
+        })
+        .as_object()
+        .cloned()
+        .expect("output schema object"),
+    ))
 }
 
 fn tool_response() -> CallToolResult {
     if env::var_os("TOOLTEST_TEST_SERVER_CALL_ERROR").is_some() {
-        return CallToolResult::error(vec![Content::text("boom")]);
+        return CallToolResult::error(vec![ContentBlock::text("boom")]);
     }
     CallToolResult::structured(json!({ "status": "ok" }))
 }
@@ -309,11 +301,7 @@ pub fn list_tools_response(id: RequestId, tools: Vec<Tool>) -> ServerJsonRpcMess
     ServerJsonRpcMessage::Response(JsonRpcResponse {
         jsonrpc: JsonRpcVersion2_0,
         id,
-        result: ServerResult::ListToolsResult(rmcp::model::ListToolsResult {
-            tools,
-            next_cursor: None,
-            meta: None,
-        }),
+        result: ServerResult::ListToolsResult(rmcp::model::ListToolsResult::with_all_items(tools)),
     })
 }
 
@@ -321,12 +309,7 @@ fn init_response(id: RequestId) -> ServerJsonRpcMessage {
     ServerJsonRpcMessage::Response(JsonRpcResponse {
         jsonrpc: JsonRpcVersion2_0,
         id,
-        result: ServerResult::InitializeResult(InitializeResult {
-            protocol_version: ServerInfo::default().protocol_version,
-            capabilities: ServerInfo::default().capabilities,
-            server_info: ServerInfo::default().server_info,
-            instructions: None,
-        }),
+        result: ServerResult::InitializeResult(InitializeResult::default()),
     })
 }
 
@@ -433,7 +416,7 @@ mod tests {
     fn handle_message_ignores_error() {
         let error = ClientJsonRpcMessage::Error(rmcp::model::JsonRpcError {
             jsonrpc: rmcp::model::JsonRpcVersion2_0,
-            id: NumberOrString::Number(1),
+            id: Some(NumberOrString::Number(1)),
             error: rmcp::model::ErrorData::internal_error("test", None),
         });
         let response = handle_message(error);

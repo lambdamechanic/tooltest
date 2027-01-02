@@ -28,11 +28,7 @@ pub(super) fn validate_tools_with_serializer(
     config: &SchemaConfig,
     serialize: fn(&ListToolsResult) -> Result<serde_json::Value, serde_json::Error>,
 ) -> Result<Vec<Tool>, String> {
-    let list_tools = ListToolsResult {
-        tools,
-        next_cursor: None,
-        meta: None,
-    };
+    let list_tools = ListToolsResult::with_all_items(tools);
     // ListToolsResult is expected to be JSON-serializable, but we handle failures to avoid panics
     // and keep output validation on the same structured-error path.
     let payload = serialize(&list_tools)

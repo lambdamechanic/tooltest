@@ -50,11 +50,7 @@ impl HttpTestServer {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn list_tools_http_succeeds_with_streamable_server() {
-    let http_config = StreamableHttpServerConfig {
-        stateful_mode: true,
-        sse_keep_alive: None,
-        ..Default::default()
-    };
+    let http_config = StreamableHttpServerConfig::default().with_sse_keep_alive(None);
     let service: StreamableHttpService<HttpTestServer, LocalSessionManager> =
         StreamableHttpService::new(
             || Ok(HttpTestServer::new()),

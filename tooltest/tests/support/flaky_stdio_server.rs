@@ -4,8 +4,8 @@ use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
 use rmcp::model::{
-    CallToolRequest, CallToolResult, ClientJsonRpcMessage, ClientRequest, Content,
-    InitializeResult, JsonRpcMessage, JsonRpcResponse, JsonRpcVersion2_0, RequestId, ServerInfo,
+    CallToolRequest, CallToolResult, ClientJsonRpcMessage, ClientRequest, ContentBlock,
+    InitializeResult, JsonRpcMessage, JsonRpcResponse, JsonRpcVersion2_0, RequestId,
     ServerJsonRpcMessage, ServerResult, Tool,
 };
 use serde_json::json;
@@ -144,21 +144,20 @@ fn tool_with_schemas(
     input_schema: serde_json::Value,
     output_schema: Option<serde_json::Value>,
 ) -> Tool {
-    Tool {
-        name: name.to_string().into(),
-        title: None,
-        description: Some("Hashes input to pick success, error, crash, or stdout-noise.".into()),
-        input_schema: Arc::new(
-            input_schema
-                .as_object()
-                .cloned()
-                .expect("input schema object"),
-        ),
-        output_schema: output_schema
-            .map(|schema| Arc::new(schema.as_object().cloned().expect("output schema object"))),
-        annotations: None,
-        icons: None,
-        meta: None,
+    {
+        let mut tool = Tool::new_with_raw(
+            name.to_string(),
+            Some("Hashes input to pick success, error, crash, or stdout-noise.".into()),
+            Arc::new(
+                input_schema
+                    .as_object()
+                    .cloned()
+                    .expect("input schema object"),
+            ),
+        );
+        tool.output_schema = output_schema
+            .map(|schema| Arc::new(schema.as_object().cloned().expect("output schema object")));
+        tool
     }
 }
 
@@ -168,7 +167,7 @@ fn tool_response(id: RequestId, arguments: Option<rmcp::model::JsonObject>) -> R
         Err(message) => {
             return ResponseAction::Json(call_tool_response(
                 id,
-                CallToolResult::error(vec![Content::text(message)]),
+                CallToolResult::error(vec![ContentBlock::text(message)]),
             ));
         }
     };
@@ -202,7 +201,7 @@ fn tool_response(id: RequestId, arguments: Option<rmcp::model::JsonObject>) -> R
         }
         2..=ERROR_BUCKET_MAX => ResponseAction::Json(call_tool_response(
             id,
-            CallToolResult::error(vec![Content::text(format!(
+            CallToolResult::error(vec![ContentBlock::text(format!(
                 "well-behaved failure (hash {hash}, bucket {bucket})"
             ))]),
         )),
@@ -261,11 +260,7 @@ fn list_tools_response(id: RequestId, tools: Vec<Tool>) -> ServerJsonRpcMessage 
     ServerJsonRpcMessage::Response(JsonRpcResponse {
         jsonrpc: JsonRpcVersion2_0,
         id,
-        result: ServerResult::ListToolsResult(rmcp::model::ListToolsResult {
-            tools,
-            next_cursor: None,
-            meta: None,
-        }),
+        result: ServerResult::ListToolsResult(rmcp::model::ListToolsResult::with_all_items(tools)),
     })
 }
 
@@ -273,12 +268,7 @@ fn init_response(id: RequestId) -> ServerJsonRpcMessage {
     ServerJsonRpcMessage::Response(JsonRpcResponse {
         jsonrpc: JsonRpcVersion2_0,
         id,
-        result: ServerResult::InitializeResult(InitializeResult {
-            protocol_version: ServerInfo::default().protocol_version,
-            capabilities: ServerInfo::default().capabilities,
-            server_info: ServerInfo::default().server_info,
-            instructions: None,
-        }),
+        result: ServerResult::InitializeResult(InitializeResult::default()),
     })
 }
 
@@ -286,8 +276,8 @@ fn init_response(id: RequestId) -> ServerJsonRpcMessage {
 mod tests {
     use super::*;
     use rmcp::model::{
-        CallToolRequest, CallToolRequestParam, ClientJsonRpcMessage, ClientNotification,
-        ClientRequest, Extensions, InitializeRequest, InitializeRequestParam,
+        CallToolRequest, CallToolRequestParams, ClientJsonRpcMessage, ClientNotification,
+        ClientRequest, Extensions, InitializeRequest, InitializeRequestParams,
         InitializedNotification, JsonRpcRequest, JsonRpcVersion2_0, ListToolsRequest,
         NumberOrString, PingRequest, RequestId, ServerResult,
     };
@@ -349,7 +339,7 @@ mod tests {
 
     fn initialize_line() -> String {
         let request = ClientRequest::InitializeRequest(InitializeRequest::new(
-            InitializeRequestParam::default(),
+            InitializeRequestParams::default(),
         ));
         request_line(request, 1)
     }
@@ -366,14 +356,9 @@ mod tests {
     fn call_tool_line(value: &str) -> String {
         let mut arguments = serde_json::Map::new();
         arguments.insert("value".to_string(), JsonValue::String(value.to_string()));
-        let request = ClientRequest::CallToolRequest(CallToolRequest {
-            method: Default::default(),
-            params: CallToolRequestParam {
-                name: TOOL_NAME.to_string().into(),
-                arguments: Some(arguments),
-            },
-            extensions: Extensions::default(),
-        });
+        let request = ClientRequest::CallToolRequest(CallToolRequest::new(
+            CallToolRequestParams::new(TOOL_NAME.to_string()).with_arguments(arguments),
+        ));
         request_line(request, 3)
     }
 
@@ -506,7 +491,7 @@ mod tests {
             jsonrpc: JsonRpcVersion2_0,
             id: RequestId::Number(1),
             request: ClientRequest::InitializeRequest(InitializeRequest::new(
-                InitializeRequestParam::default(),
+                InitializeRequestParams::default(),
             )),
         });
         let init_action = handle_message(init).expect("init action");
@@ -687,7 +672,7 @@ mod tests {
     fn call_result_from_response_panics_on_error_message() {
         let response = ServerJsonRpcMessage::error(
             rmcp::ErrorData::invalid_params("boom", None),
-            NumberOrString::Number(1),
+            Some(NumberOrString::Number(1)),
         );
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             call_result_from_response(response)

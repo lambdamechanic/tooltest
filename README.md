@@ -296,6 +296,13 @@ println!("found {} tools", tools.len());
 
 ## External Rust test example
 
+Tool listing follows up to 1,024 pages. If the last page still provides a cursor,
+Tooltest reports a pagination error instead of testing an incomplete catalog.
+
+When upgrading from rmcp 0.12, use rmcp 3.13 for custom transports and SDK model
+values passed to `tooltest-core`. Construct `ToolInvocation` with `name` and
+`arguments` as below; it is now a Tooltest type rather than an SDK alias.
+
 This is an example integration test in another crate that uses `tooltest-core` to exercise a hosted MCP HTTP endpoint.
 
 ```rust

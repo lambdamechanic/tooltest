@@ -4,8 +4,8 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParam, ClientJsonRpcMessage, ClientRequest, Extensions,
-    JsonRpcRequest, JsonRpcVersion2_0, RequestId,
+    CallToolRequest, CallToolRequestParams, ClientJsonRpcMessage, ClientRequest, JsonRpcRequest,
+    JsonRpcVersion2_0, RequestId,
 };
 use serde_json::Value as JsonValue;
 use tooltest_test_support as _;
@@ -32,14 +32,9 @@ fn find_value_for_bucket(target: u64) -> String {
 fn call_tool_line(value: &str) -> String {
     let mut arguments = serde_json::Map::new();
     arguments.insert("value".to_string(), JsonValue::String(value.to_string()));
-    let request = ClientRequest::CallToolRequest(CallToolRequest {
-        method: Default::default(),
-        params: CallToolRequestParam {
-            name: "flaky_echo".to_string().into(),
-            arguments: Some(arguments),
-        },
-        extensions: Extensions::default(),
-    });
+    let request = ClientRequest::CallToolRequest(CallToolRequest::new(
+        CallToolRequestParams::new("flaky_echo".to_string()).with_arguments(arguments),
+    ));
     let message = ClientJsonRpcMessage::Request(JsonRpcRequest {
         jsonrpc: JsonRpcVersion2_0,
         id: RequestId::Number(1),

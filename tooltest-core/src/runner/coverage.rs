@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use rmcp::model::CallToolResult;
 use serde_json::Number;
 
@@ -147,7 +147,7 @@ impl<'a> CoverageTracker<'a> {
             input: invocation.clone(),
             output,
             error,
-            timestamp: Utc::now().to_rfc3339(),
+            timestamp: Timestamp::now().to_string(),
         };
         let calls = self
             .call_history
@@ -174,11 +174,10 @@ impl<'a> CoverageTracker<'a> {
                     self.corpus.mine_text(&text.text);
                 }
                 if let Some(resource) = content.as_resource() {
-                    match &resource.resource {
-                        rmcp::model::ResourceContents::TextResourceContents { text, .. } => {
-                            self.corpus.mine_text(text);
-                        }
-                        rmcp::model::ResourceContents::BlobResourceContents { .. } => {}
+                    if let rmcp::model::ResourceContents::TextResourceContents { text, .. } =
+                        &resource.resource
+                    {
+                        self.corpus.mine_text(text);
                     }
                 }
             }

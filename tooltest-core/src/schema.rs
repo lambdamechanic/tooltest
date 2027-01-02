@@ -2,8 +2,9 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::OnceLock;
 
+use crate::CallToolRequestParam;
 use jsonschema::{draft202012, Validator};
-use rmcp::model::{CallToolRequestParam, CallToolResult, ListToolsResult};
+use rmcp::model::{CallToolResult, ListToolsResult};
 use serde_json::Value as JsonValue;
 
 use crate::{SchemaConfig, SchemaVersion};

@@ -9,7 +9,9 @@ license = "MIT"
 repository = "https://github.com/lambdamechanic/tooltest"
 
 [workspace.dependencies]
-rmcp = "0.12"
+# 3.14+ rejects malformed initialize versions before mcp_schema_min_version
+# can apply the configured severity. Keep the handshake regression test green.
+rmcp = { version = "~3.13.0", default-features = false, features = ["base64", "server", "macros"] }
 
 [workspace.metadata.llvm-cov]
 ignore-filename-regex = "stdio_test_server\\.rs|tooltest_test_server\\.rs"

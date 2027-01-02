@@ -50,8 +50,8 @@ impl Drop for EnvVarGuard {
 
 use rmcp::model::{
     CallToolResult, ClientJsonRpcMessage, ClientRequest, ErrorData, InitializeResult,
-    JsonRpcMessage, JsonRpcResponse, JsonRpcVersion2_0, RequestId, ServerInfo,
-    ServerJsonRpcMessage, ServerResult, Tool,
+    JsonRpcMessage, JsonRpcResponse, JsonRpcVersion2_0, RequestId, ServerJsonRpcMessage,
+    ServerResult, Tool,
 };
 use rmcp::service::RoleClient;
 use rmcp::transport::Transport;
@@ -63,21 +63,20 @@ pub fn tool_with_schemas(
     input_schema: serde_json::Value,
     output_schema: Option<serde_json::Value>,
 ) -> Tool {
-    Tool {
-        name: name.to_string().into(),
-        title: None,
-        description: None,
-        input_schema: Arc::new(
-            input_schema
-                .as_object()
-                .cloned()
-                .expect("input schema object"),
-        ),
-        output_schema: output_schema
-            .map(|schema| Arc::new(schema.as_object().cloned().expect("output schema object"))),
-        annotations: None,
-        icons: None,
-        meta: None,
+    {
+        let mut tool = Tool::new_with_raw(
+            name.to_string(),
+            None,
+            Arc::new(
+                input_schema
+                    .as_object()
+                    .cloned()
+                    .expect("input schema object"),
+            ),
+        );
+        tool.output_schema = output_schema
+            .map(|schema| Arc::new(schema.as_object().cloned().expect("output schema object")));
+        tool
     }
 }
 
@@ -93,11 +92,7 @@ pub fn list_tools_response(id: RequestId, tools: Vec<Tool>) -> ServerJsonRpcMess
     ServerJsonRpcMessage::Response(JsonRpcResponse {
         jsonrpc: JsonRpcVersion2_0,
         id,
-        result: ServerResult::ListToolsResult(rmcp::model::ListToolsResult {
-            tools,
-            next_cursor: None,
-            meta: None,
-        }),
+        result: ServerResult::ListToolsResult(rmcp::model::ListToolsResult::with_all_items(tools)),
     })
 }
 
@@ -105,12 +100,7 @@ pub fn init_response(id: RequestId) -> ServerJsonRpcMessage {
     ServerJsonRpcMessage::Response(JsonRpcResponse {
         jsonrpc: JsonRpcVersion2_0,
         id,
-        result: ServerResult::InitializeResult(InitializeResult {
-            protocol_version: ServerInfo::default().protocol_version,
-            capabilities: ServerInfo::default().capabilities,
-            server_info: ServerInfo::default().server_info,
-            instructions: None,
-        }),
+        result: ServerResult::InitializeResult(InitializeResult::default()),
     })
 }
 
@@ -300,10 +290,10 @@ impl Transport<RoleClient> for RunnerTransport {
             let server_message = match &request.request {
                 ClientRequest::InitializeRequest(_) => Some(init_response(request.id.clone())),
                 ClientRequest::ListToolsRequest(_) => list_tools_error
-                    .map(|error| ServerJsonRpcMessage::error(error, request.id.clone()))
+                    .map(|error| ServerJsonRpcMessage::error(error, Some(request.id.clone())))
                     .or_else(|| Some(list_tools_response(request.id.clone(), tools))),
                 ClientRequest::CallToolRequest(_) => call_tool_error
-                    .map(|error| ServerJsonRpcMessage::error(error, request.id.clone()))
+                    .map(|error| ServerJsonRpcMessage::error(error, Some(request.id.clone())))
                     .or_else(|| Some(call_tool_response(request.id.clone(), response))),
                 _ => None,
             };
@@ -332,9 +322,9 @@ impl Transport<RoleClient> for RunnerTransport {
 mod tests {
     use super::*;
     use rmcp::model::{
-        ClientNotification, ClientRequest, InitializeRequest, InitializeRequestParam,
+        ClientNotification, ClientRequest, InitializeRequest, InitializeRequestParams,
         InitializedNotification, ListPromptsRequest, ListToolsRequest, NumberOrString,
-        PaginatedRequestParam, ServerJsonRpcMessage, ServerResult,
+        PaginatedRequestParams, ServerJsonRpcMessage, ServerResult,
     };
 
     fn run_async<F: std::future::Future>(future: F) -> F::Output {
@@ -347,7 +337,7 @@ mod tests {
     fn init_message(id: i64) -> ClientJsonRpcMessage {
         ClientJsonRpcMessage::request(
             ClientRequest::InitializeRequest(InitializeRequest::new(
-                InitializeRequestParam::default(),
+                InitializeRequestParams::default(),
             )),
             NumberOrString::Number(id),
         )
@@ -357,7 +347,7 @@ mod tests {
         ClientJsonRpcMessage::request(
             ClientRequest::ListToolsRequest(ListToolsRequest {
                 method: Default::default(),
-                params: Some(PaginatedRequestParam { cursor: None }),
+                params: Some(PaginatedRequestParams::default()),
                 extensions: Default::default(),
             }),
             NumberOrString::Number(id),
@@ -368,7 +358,7 @@ mod tests {
         ClientJsonRpcMessage::request(
             ClientRequest::ListPromptsRequest(ListPromptsRequest {
                 method: Default::default(),
-                params: Some(PaginatedRequestParam { cursor: None }),
+                params: Some(PaginatedRequestParams::default()),
                 extensions: Default::default(),
             }),
             NumberOrString::Number(id),
@@ -510,11 +500,9 @@ mod tests {
         let message = ServerJsonRpcMessage::Response(rmcp::model::JsonRpcResponse {
             jsonrpc: rmcp::model::JsonRpcVersion2_0,
             id: rmcp::model::RequestId::Number(1),
-            result: ServerResult::ListToolsResult(rmcp::model::ListToolsResult {
-                tools: Vec::new(),
-                next_cursor: None,
-                meta: None,
-            }),
+            result: ServerResult::ListToolsResult(rmcp::model::ListToolsResult::with_all_items(
+                Vec::new(),
+            )),
         });
         assert_init_response(message);
     }

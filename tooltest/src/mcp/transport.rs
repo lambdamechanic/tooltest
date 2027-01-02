@@ -1,7 +1,7 @@
 use futures::stream::Stream;
 use rmcp::model::{
     ClientJsonRpcMessage, ClientNotification, ClientRequest, InitializeRequest,
-    InitializeRequestParam, InitializedNotification, NumberOrString,
+    InitializeRequestParams, InitializedNotification, NumberOrString,
 };
 use rmcp::RoleServer;
 use std::collections::VecDeque;
@@ -65,7 +65,9 @@ impl Stream for TestStreamState {
 
 pub(super) fn stdio_test_transport() -> (NoopSink, TestStreamState) {
     let init = ClientJsonRpcMessage::request(
-        ClientRequest::InitializeRequest(InitializeRequest::new(InitializeRequestParam::default())),
+        ClientRequest::InitializeRequest(
+            InitializeRequest::new(InitializeRequestParams::default()),
+        ),
         NumberOrString::Number(1),
     );
     let initialized = ClientJsonRpcMessage::notification(
@@ -83,7 +85,9 @@ pub(super) fn stdio_bad_transport() -> (NoopSink, TestStreamState) {
 
 pub(super) fn stdio_panic_transport() -> (NoopSink, TestStreamState) {
     let init = ClientJsonRpcMessage::request(
-        ClientRequest::InitializeRequest(InitializeRequest::new(InitializeRequestParam::default())),
+        ClientRequest::InitializeRequest(
+            InitializeRequest::new(InitializeRequestParams::default()),
+        ),
         NumberOrString::Number(1),
     );
     let initialized = ClientJsonRpcMessage::notification(

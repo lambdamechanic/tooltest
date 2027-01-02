@@ -38,16 +38,11 @@ fn draw_once<T: Send + 'static>(mut f: impl FnMut(&TestCase) -> T) -> T {
 }
 
 fn tool_with_schema(name: &str, schema: JsonValue) -> PreparedTool {
-    PreparedTool::new(Tool {
-        name: name.to_string().into(),
-        title: None,
-        description: None,
-        input_schema: Arc::new(schema.as_object().cloned().expect("schema object")),
-        output_schema: None,
-        annotations: None,
-        icons: None,
-        meta: None,
-    })
+    PreparedTool::new(Tool::new_with_raw(
+        name.to_string(),
+        None,
+        Arc::new(schema.as_object().cloned().expect("schema object")),
+    ))
 }
 
 #[test]

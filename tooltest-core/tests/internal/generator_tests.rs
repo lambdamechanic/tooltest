@@ -56,16 +56,7 @@ fn draw_many<T: Send + 'static>(count: usize, mut f: impl FnMut(&TestCase) -> T)
 }
 
 fn tool_with_schema(name: &str, schema: JsonObject) -> PreparedTool {
-    PreparedTool::new(Tool {
-        name: name.to_string().into(),
-        title: None,
-        description: None,
-        input_schema: Arc::new(schema),
-        output_schema: None,
-        annotations: None,
-        icons: None,
-        meta: None,
-    })
+    PreparedTool::new(Tool::new_with_raw(name.to_string(), None, Arc::new(schema)))
 }
 
 fn tool_with_schema_value(name: &str, schema: serde_json::Value) -> PreparedTool {

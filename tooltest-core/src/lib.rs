@@ -42,9 +42,7 @@ pub use lints::{
     MissingStructuredContentLint, NoCrashLint, OutputSchemaCompileLint,
     DEFAULT_JSON_SCHEMA_DIALECT,
 };
-pub use rmcp::model::{
-    CallToolRequestParam, CallToolResult, ErrorCode, ErrorData, JsonObject, Tool,
-};
+pub use rmcp::model::{CallToolResult, ErrorCode, ErrorData, JsonObject, Tool};
 pub use rmcp::service::{ClientInitializeError, ServiceError};
 pub use runner::{run_http, run_stdio, run_with_session, RunnerOptions};
 pub use schema::{
@@ -571,6 +569,16 @@ impl fmt::Debug for RunConfig {
             .field("lint_config_source", &self.lints.source())
             .finish()
     }
+}
+
+/// Stable tool call parameters used by callers and serialized traces.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, JsonSchema)]
+pub struct CallToolRequestParam {
+    /// Name of the tool to invoke.
+    pub name: std::borrow::Cow<'static, str>,
+    /// Arguments supplied to the tool, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<JsonObject>,
 }
 
 /// A generated tool invocation.

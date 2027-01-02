@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde_json::json;
 
 use crate::coverage_filter::is_coverage_tool_eligible;
@@ -59,17 +59,16 @@ impl LintRule for MaxToolsLint {
 #[derive(Clone, Debug)]
 pub struct McpSchemaMinVersionLint {
     definition: LintDefinition,
-    min_version: NaiveDate,
+    min_version: Date,
     min_version_raw: String,
 }
 
 impl McpSchemaMinVersionLint {
     pub fn new(definition: LintDefinition, min_version: impl Into<String>) -> Result<Self, String> {
         let min_version_raw = min_version.into();
-        let min_version =
-            NaiveDate::parse_from_str(&min_version_raw, "%Y-%m-%d").map_err(|_| {
-                format!("invalid minimum protocol version '{min_version_raw}'; expected YYYY-MM-DD")
-            })?;
+        let min_version = Date::strptime("%Y-%m-%d", &min_version_raw).map_err(|_| {
+            format!("invalid minimum protocol version '{min_version_raw}'; expected YYYY-MM-DD")
+        })?;
         Ok(Self {
             definition,
             min_version,
@@ -91,7 +90,7 @@ impl LintRule for McpSchemaMinVersionLint {
         if trimmed.is_empty() {
             return vec![LintFinding::new("server reported an empty protocolVersion")];
         }
-        let parsed = match NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let parsed = match Date::strptime("%Y-%m-%d", trimmed) {
             Ok(parsed) => parsed,
             Err(_) => {
                 return vec![LintFinding::new(format!(

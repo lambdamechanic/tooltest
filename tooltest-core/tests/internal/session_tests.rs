@@ -4,12 +4,10 @@ use crate::{
     ClientInitializeError, ErrorCode, ErrorData, ServiceError, SessionDriver, SessionError,
     ToolInvocation,
 };
-#[cfg(coverage)]
-use axum::response::IntoResponse;
 use rmcp::model::{
-    CallToolResult, ClientJsonRpcMessage, ClientRequest, Content, InitializeResult, JsonRpcMessage,
-    JsonRpcNotification, JsonRpcResponse, JsonRpcVersion2_0, ListToolsRequest,
-    PaginatedRequestParam, ServerInfo, ServerJsonRpcMessage, ServerResult,
+    CallToolResult, ClientJsonRpcMessage, ClientRequest, ContentBlock, InitializeResult,
+    JsonRpcMessage, JsonRpcNotification, JsonRpcResponse, JsonRpcVersion2_0, ListToolsRequest,
+    PaginatedRequestParams, ServerJsonRpcMessage, ServerResult,
 };
 use rmcp::transport::Transport;
 use serde_json::json;
@@ -20,7 +18,9 @@ struct TestTransport {
     requests: Arc<Mutex<Vec<ClientJsonRpcMessage>>>,
     responses: Arc<AsyncMutex<mpsc::UnboundedReceiver<ServerJsonRpcMessage>>>,
     response_tx: mpsc::UnboundedSender<ServerJsonRpcMessage>,
+    tool_pages: usize,
     fail_initialize: bool,
+    initialize: InitializeResult,
 }
 
 impl TestTransport {
@@ -30,7 +30,9 @@ impl TestTransport {
             requests: Arc::new(Mutex::new(Vec::new())),
             responses: Arc::new(AsyncMutex::new(response_rx)),
             response_tx,
+            tool_pages: 1,
             fail_initialize: false,
+            initialize: InitializeResult::default(),
         }
     }
 
@@ -61,7 +63,23 @@ impl Transport<rmcp::service::RoleClient> for TestTransport {
                     if self.fail_initialize {
                         return std::future::ready(Err(TransportError("connect")));
                     }
-                    Some(init_response(request.id.clone()))
+                    Some(init_response(request.id.clone(), self.initialize.clone()))
+                }
+                ClientRequest::ListToolsRequest(list) => {
+                    let page = list
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.cursor.as_ref())
+                        .map_or(1, |cursor| cursor.parse::<usize>().unwrap());
+                    let mut result = rmcp::model::ListToolsResult::with_all_items(vec![
+                        tooltest_test_support::stub_tool(&format!("tool_{page}")),
+                    ]);
+                    result.next_cursor = (page < self.tool_pages).then(|| (page + 1).to_string());
+                    Some(ServerJsonRpcMessage::Response(JsonRpcResponse {
+                        jsonrpc: JsonRpcVersion2_0,
+                        id: request.id.clone(),
+                        result: ServerResult::ListToolsResult(result),
+                    }))
                 }
                 ClientRequest::CallToolRequest(_) => Some(call_tool_response(request.id.clone())),
                 _ => None,
@@ -146,7 +164,10 @@ impl Transport<rmcp::service::RoleClient> for FailingCallTransport {
             if let JsonRpcMessage::Request(request) = &item {
                 match &request.request {
                     ClientRequest::InitializeRequest(_) => {
-                        let _ = response_tx.send(init_response(request.id.clone()));
+                        let _ = response_tx.send(init_response(
+                            request.id.clone(),
+                            InitializeResult::default(),
+                        ));
                         return Ok(());
                     }
                     ClientRequest::CallToolRequest(_) => {
@@ -194,6 +215,45 @@ async fn connect_sends_initialize_and_initialized() {
     ));
     assert!(matches!(requests[2], JsonRpcMessage::Request(_)));
     assert_eq!(response.is_error, Some(false));
+}
+
+#[tokio::test]
+async fn tool_listing_follows_cursors_beyond_the_sdk_default() {
+    let mut transport = TestTransport::new();
+    transport.tool_pages = 1024;
+    let driver = SessionDriver::connect_with_transport(transport)
+        .await
+        .unwrap();
+    let tools = driver.list_tools().await.unwrap();
+    assert_eq!(tools.len(), 1024);
+    assert_eq!(tools[64].name, "tool_65");
+    assert_eq!(tools.last().unwrap().name, "tool_1024");
+}
+
+#[tokio::test]
+async fn tool_listing_rejects_excess_pages_instead_of_truncating() {
+    let mut transport = TestTransport::new();
+    transport.tool_pages = 1025;
+    let driver = SessionDriver::connect_with_transport(transport)
+        .await
+        .unwrap();
+    let Err(SessionError::Service(error)) = driver.list_tools().await else {
+        panic!("expected pagination error");
+    };
+    assert!(matches!(
+        *error,
+        ServiceError::ListPaginationExceeded { max_pages: 1024 }
+    ));
+}
+
+#[tokio::test]
+async fn malformed_protocol_version_reaches_the_configurable_lint() {
+    let mut transport = TestTransport::new();
+    transport.initialize.protocol_version = serde_json::from_value(json!("unknown")).unwrap();
+    let driver = SessionDriver::connect_with_transport(transport)
+        .await
+        .expect("connect");
+    assert_eq!(driver.server_protocol_version().as_deref(), Some("unknown"));
 }
 
 #[tokio::test]
@@ -314,41 +374,12 @@ async fn connect_http_reports_error_with_raw_token() {
 }
 
 #[cfg(coverage)]
-async fn mcp_test_handler(
-    axum::Json(payload): axum::Json<serde_json::Value>,
-) -> axum::response::Response {
-    let method = payload
-        .get("method")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default();
-
-    if method == "initialized" {
-        return axum::http::StatusCode::NO_CONTENT.into_response();
-    }
-
-    let id = payload
-        .get("id")
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
-    let info = ServerInfo::default();
-    let result = InitializeResult {
-        protocol_version: info.protocol_version,
-        capabilities: info.capabilities,
-        server_info: info.server_info,
-        instructions: None,
-    };
-    let response = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": result,
-    });
-    axum::Json(response).into_response()
-}
-
-#[cfg(coverage)]
 #[tokio::test]
 async fn connect_http_reports_error_with_local_server() {
-    let router = axum::Router::new().route("/mcp", axum::routing::post(mcp_test_handler));
+    let router = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(|| async { axum::http::StatusCode::FORBIDDEN }),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -371,7 +402,7 @@ async fn connect_http_reports_error_with_local_server() {
     )
     .await
     .expect("connect timeout");
-    assert!(result.is_err());
+    assert!(matches!(result, Err(SessionError::Initialize(_))));
 
     let _ = shutdown_tx.send(());
     handle.await.expect("server");
@@ -416,7 +447,7 @@ async fn test_transport_unhandled_request_and_close() {
     let request = ClientJsonRpcMessage::request(
         ClientRequest::ListToolsRequest(ListToolsRequest {
             method: Default::default(),
-            params: Some(PaginatedRequestParam { cursor: None }),
+            params: Some(PaginatedRequestParams::default()),
             extensions: Default::default(),
         }),
         rmcp::model::NumberOrString::Number(99),
@@ -426,7 +457,7 @@ async fn test_transport_unhandled_request_and_close() {
 }
 
 fn call_tool_response(id: rmcp::model::RequestId) -> ServerJsonRpcMessage {
-    let result = CallToolResult::success(vec![Content::text("ok")]);
+    let result = CallToolResult::success(vec![ContentBlock::text("ok")]);
     ServerJsonRpcMessage::Response(JsonRpcResponse {
         jsonrpc: JsonRpcVersion2_0,
         id,
@@ -434,15 +465,10 @@ fn call_tool_response(id: rmcp::model::RequestId) -> ServerJsonRpcMessage {
     })
 }
 
-fn init_response(id: rmcp::model::RequestId) -> ServerJsonRpcMessage {
+fn init_response(id: rmcp::model::RequestId, result: InitializeResult) -> ServerJsonRpcMessage {
     ServerJsonRpcMessage::Response(JsonRpcResponse {
         jsonrpc: JsonRpcVersion2_0,
         id,
-        result: ServerResult::InitializeResult(InitializeResult {
-            protocol_version: ServerInfo::default().protocol_version,
-            capabilities: ServerInfo::default().capabilities,
-            server_info: ServerInfo::default().server_info,
-            instructions: None,
-        }),
+        result: ServerResult::InitializeResult(result),
     })
 }

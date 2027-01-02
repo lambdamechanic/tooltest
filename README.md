@@ -249,10 +249,6 @@ settings as the MCP server process.
 
 ## Lint configuration
 
-The MCP client must negotiate a supported protocol version before linting starts.
-An unknown or malformed `protocolVersion` fails initialization even when
-`mcp_schema_min_version` is disabled. That lint checks the age of a negotiated version.
-
 Tooltest loads lint configuration from `tooltest.toml`. It searches upward from the current working
 directory to the git root; if found, that config is used. Otherwise it falls back to
 `~/.config/tooltest.toml`, and if no file exists it uses the built-in defaults.
@@ -299,6 +295,10 @@ println!("found {} tools", tools.len());
 ---
 
 ## External Rust test example
+
+When upgrading from rmcp 0.12, use rmcp 3.13 for custom transports and SDK model
+values passed to `tooltest-core`. Construct `ToolInvocation` with `name` and
+`arguments` as below; it is now a Tooltest type rather than an SDK alias.
 
 This is an example integration test in another crate that uses `tooltest-core` to exercise a hosted MCP HTTP endpoint.
 

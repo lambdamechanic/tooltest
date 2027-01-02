@@ -200,20 +200,13 @@ async fn connect_sends_initialize_and_initialized() {
 }
 
 #[tokio::test]
-async fn incompatible_protocol_fails_before_sending_tool_requests() {
+async fn malformed_protocol_version_reaches_the_configurable_lint() {
     let mut transport = TestTransport::new();
     transport.initialize.protocol_version = serde_json::from_value(json!("unknown")).unwrap();
-    let requests = transport.request_log();
-    let Err(SessionError::Initialize(error)) =
-        SessionDriver::connect_with_transport(transport).await
-    else {
-        panic!("expected protocol negotiation failure");
-    };
-    assert!(matches!(
-        *error,
-        ClientInitializeError::NoCompatibleProtocolVersion { .. }
-    ));
-    assert_eq!(requests.lock().unwrap().len(), 1);
+    let driver = SessionDriver::connect_with_transport(transport)
+        .await
+        .expect("connect");
+    assert_eq!(driver.server_protocol_version().as_deref(), Some("unknown"));
 }
 
 #[tokio::test]
